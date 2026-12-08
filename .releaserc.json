@@ -72,6 +72,8 @@
       "@semantic-release/release-notes-generator",
       {
         "preset": "conventionalcommits",
+        "linkCompare": false,
+        "linkReferences": true,
         "presetConfig": {
           "types": [
             {
@@ -144,7 +146,7 @@
       "@semantic-release/changelog",
       {
         "changelogFile": "CHANGELOG.md",
-        "changelogTitle": "# Changelog"
+        "changelogTitle": "# Changelog\n\nNotable changes to DotaWatch, organized by release."
       }
     ],
     [
