@@ -5,6 +5,16 @@ All notable changes to DotaWatch are documented here.
 DotaWatch follows Semantic Versioning. Release notes are generated from
 Conventional Commits by semantic-release.
 
+## [1.1.0](https://github.com/abduk%61birov/dotawatch/compare/v1.0.2...v1.1.0) (2026-12-14)
+
+### Added
+
+* integrate redesigned match cards and harden delivery ([b165d51](https://github.com/abduk%61birov/dotawatch/commit/b165d51299c8d3c784736ac444b62ac038c9b2c5))
+
+### Fixed
+
+* restore match previews and preserve series scores across restarts ([2c11f42](https://github.com/abduk%61birov/dotawatch/commit/2c11f4273c97a2cd3d57b426d25f2d479d4ae883))
+
 ## [1.0.2](https://github.com/abduk%61birov/dotawatch/compare/v1.0.1...v1.0.2) (2026-12-08)
 
 ### Fixed
