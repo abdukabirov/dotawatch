@@ -239,6 +239,14 @@ def get_leagues() -> list[dict]:
     return rows if isinstance(rows, list) else []
 
 
+def get_cached_pro_matches(league_id: int) -> list[dict]:
+    """Read recent results without triggering another request during a bot cycle."""
+    rows = _cached_payload("pro_matches", "latest", OPENDOTA_PRO_MATCHES_TTL_SECONDS)
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict) and str(row.get("leagueid")) == str(league_id)]
+
+
 def get_recent_pro_matches(league_ids: set[int] | list[int], take: int = 50) -> list[dict]:
     wanted = {int(x) for x in league_ids}
     if not wanted:

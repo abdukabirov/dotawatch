@@ -7,6 +7,101 @@ from src.bot.readiness import result_asset_gaps
 
 
 class MatchContextTests(unittest.TestCase):
+    @patch.object(main, "state", {})
+    @patch("opendota_discovery._cached_payload")
+    @patch.object(main, "get_league_matches")
+    def test_incomplete_league_history_uses_same_series_only(self, league, cache):
+        from storage import remember_match_post
+
+        games = [
+            dict(match_id=mid, leagueid=20635, series_id=1178771, series_type=1,
+                 start_time=start, radiant_team_id=r, dire_team_id=d, radiant_win=True)
+            for mid, start, r, d in [
+                (9140260774, 1797159300, 10182357, 2163),
+                (9140471389, 1797164341, 2163, 10182357),
+                (9140745348, 1797170222, 2163, 10182357),
+            ]
+        ]
+
+        def context(game, after):
+            return main._build_series_context(game["match_id"], 20635, game,
+                                              include_series_score=True,
+                                              include_current_match_in_score=after)
+
+        cache.return_value = games[::-1] + [dict(games[0], series_id=99, match_id=1)]
+        for n, before, after in [(1, (0, 0), (1, 0)), (2, (0, 1), (1, 1)), (3, (1, 1), (2, 1))]:
+            game = games[n - 1]
+            league.return_value = [game]
+            for finished, expected in [(False, before), (True, after)]:
+                ctx = context(game, finished)
+                self.assertEqual(display_game_number(ctx), n)
+                self.assertEqual(ctx["series_score"], dict(zip(("radiant", "dire"), expected)))
+
+        cache.return_value = None
+        for game in games[:2]:
+            remember_match_post(main.state, game["match_id"], "result", game)
+        league.return_value = [games[2]]
+        self.assertEqual(display_game_number(context(games[2], True)), 3)
+        league.return_value = []
+        self.assertEqual(display_game_number(context(games[2], False)), 3)
+        self.assertIsNone(display_game_number(context(dict(games[2], series_id=55), False)))
+
+    def test_series_metadata_in_both_wide_cards(self):
+        from formatter import display_series_label
+        from src.services import wide_cards
+
+        row = dict(match_id=9, series_id=7, start_time=123, radiant_team_id=1,
+                   dire_team_id=2, radiant_win=True)
+        for code, label in [(0, "BO1"), (3, "BO2"), (1, "BO3"), (2, "BO5"),
+                            (99, ""), ("unknown", ""), (True, ""), (None, "")]:
+            with self.subTest(code=code), patch.object(main, "get_league_matches", return_value=[]):
+                ctx = main._build_series_context(9, 8, dict(row, series_type=code))
+                self.assertEqual(display_series_label(ctx), label)
+                self.assertIsNone(display_game_number(ctx))
+        self.assertFalse(main._build_steam_series_context({"series_type": 3}))
+        for code, label in [(3, "BO2"), (1, "BO3"), (2, "BO5")]:
+            game = dict(row, series_type=code)
+            for after in (False, True):
+                with (self.subTest(code=code, result=after),
+                      patch.object(main, "get_league_matches", return_value=[game]),
+                      patch.object(wide_cards, "_text", wraps=wide_cards._text) as draw):
+                    ctx = main._build_series_context(9, 8, game, include_series_score=True,
+                                                     include_current_match_in_score=after)
+                    details = dict(game, duration=3026, radiant_score=33, dire_score=27)
+                    main._merge_series_context(details, ctx, include_current_map=after)
+                    render = wide_cards.render_result if after else wide_cards.render_preview
+                    with render(details):
+                        labels = [c.args[2] for c in draw.call_args_list]
+                    self.assertIn(label, " ".join(map(str, labels)))
+                    self.assertIn("GAME 1", " ".join(map(str, labels)))
+
+    def test_scheduled_bo2_wait_and_recovery(self):
+        import asyncio
+        match = {"match_id": 9}
+        runtime = {"tracked_live_matches": {"9": dict(match)}}
+        with (patch.object(main, "state", runtime), patch.object(main, "LIVE_CHECK_ENABLED", False),
+              patch.object(main, "_result_attempted_at", {}),
+              patch.object(main, "get_finished_tracked_matches", return_value=[match]),
+              patch.object(main, "get_recently_deactivated_matches", return_value=[]),
+              patch.object(main, "get_recent_finished_safety_matches", return_value=[]),
+              patch.object(main, "get_match_snapshot", return_value=match) as fetch,
+              patch.object(main, "_build_historical_preview_details", return_value=None),
+              patch.object(main, "_prepare_result", return_value=match) as prepare,
+              patch.object(main, "save_state"), patch.object(main, "send_result_post") as send):
+            self.assertEqual([main._wait_for_series_result(9, {"best_of": 2}) for _ in range(3)],
+                             [True, True, False])
+            asyncio.run(main.check_and_post())
+            prepare.assert_called_once_with(match, match, scheduled=True)
+            send.assert_awaited_once()
+            fetch.assert_called_once_with(9)
+
+    def test_result_diagnostic_with_missing_assets(self):
+        snapshot = dict(duration=3000, radiant_win=False, players=[{}])
+        with (patch.object(main, "get_opendota_health", return_value={}),
+              patch.object(main, "get_match_snapshot", return_value=snapshot),
+              patch.object(main, "_build_result_details_from_snapshot", return_value=snapshot)):
+            self.assertIn("neutral_missing=1", main._result_status_line(9))
+
     def test_missing_winner_never_falls_back_to_kills(self):
         for value in (None, "false", 0):
             with self.subTest(value=value), self.assertRaises(ValueError):
@@ -62,6 +157,39 @@ class MatchContextTests(unittest.TestCase):
         steam = main._build_steam_series_context(dict(series_type=1, radiant_series_wins=0, dire_series_wins=0))
         self.assertFalse(main._steam_preview_series_context({}, steam))
         self.assertFalse(main._steam_preview_series_context({"game_number": 2}, steam))
+
+    def test_live_preview_uses_series_history_and_rejects_stale_steam(self):
+        first = dict(match_id=1, start_time=100, series_id=4, series_type=1,
+                     radiant_team_id=11, dire_team_id=22, radiant_win=True)
+        live = dict(match_id=2, start_time=300, leagueid=8, series_id=4, series_type=1,
+                    radiant_team_id=22, dire_team_id=11)
+        steam = dict(series_type=1, radiant_series_wins=0, dire_series_wins=0,
+                     radiant_team={"team_id": 22}, dire_team={"team_id": 11})
+        with (patch.object(main, "get_match_snapshot", return_value={"picks_bans": []}),
+              patch.object(main, "get_match_details", return_value={}),
+              patch.object(main, "get_hero_map", return_value={}),
+              patch.object(main, "_apply_logo_fallback", side_effect=lambda d, _: d),
+              patch.object(main, "get_live_league_game", return_value=steam),
+              patch.object(main, "get_league_matches", return_value=[first]) as history):
+            def preview():
+                return main._build_preview_details(live, cache_draft=False)
+
+            self.assertEqual(display_game_number(preview()), 2)
+            self.assertEqual(preview()["series_score"], {"radiant": 0, "dire": 1})
+            history.return_value = []
+            self.assertIsNone(display_game_number(preview()))
+            history.return_value = [dict(first, radiant_win=None), live]
+            self.assertIsNone(display_game_number(preview()))
+            steam["dire_series_wins"] = 1
+            self.assertEqual(display_game_number(preview()), 2)
+            steam.update(radiant_team={"team_id": 11}, dire_team={"team_id": 22},
+                         radiant_series_wins=1, dire_series_wins=0)
+            self.assertEqual(preview()["series_score"], {"radiant": 0, "dire": 1})
+            steam["dire_team"] = {"team_id": 33}
+            self.assertIsNone(display_game_number(preview()))
+            history.return_value = [dict(first, start_time=400)]
+            self.assertIsNone(display_game_number(preview()))
+
 
     @patch.object(main, "get_league_matches", return_value=[])
     def test_unknown_format_and_bo5_stage_not_guessed(self, _rows):

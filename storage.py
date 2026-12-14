@@ -230,6 +230,9 @@ def remember_match_post(state: dict, match_id: int, kind: str, details: dict, me
         "radiant_score": details.get("radiant_score"),
         "dire_score": details.get("dire_score"),
     }
+    if kind == "result" and type(details.get("radiant_win")) is bool and details.get("start_time"):
+        payload["start_time"] = int(details["start_time"])
+        payload["radiant_win"] = details["radiant_win"]
     for field in ("series_score", "score_includes_current", "series_reliable"):
         if field in details:
             payload[field] = deepcopy(details[field])

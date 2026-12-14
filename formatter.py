@@ -47,17 +47,17 @@ def _winner_side(match: dict) -> bool:
 
 def display_series_label(match: dict) -> str:
     best_of = match.get("best_of")
-    if type(best_of) is int and best_of in (1, 3, 5):
+    if type(best_of) is int and best_of in (1, 2, 3, 5):
         return f"BO{best_of}"
     label = str(match.get("series_label") or "").upper()
-    return label if label in ("BO1", "BO3", "BO5") else ""
+    return label if label in ("BO1", "BO2", "BO3", "BO5") else ""
 
 
 def series_context_is_reliable(match: dict) -> bool:
     best_of = match.get("best_of")
     number = match.get("game_number")
     wins = match.get("series_score")
-    if best_of not in (3, 5) or type(number) is not int or not 1 <= number <= best_of:
+    if best_of not in (2, 3, 5) or type(number) is not int or not 1 <= number <= best_of:
         return False
     if not isinstance(wins, dict):
         return False

@@ -8,7 +8,7 @@ import image_generator as assets
 from formatter import display_game_number, display_series_label
 from image_generator import (
     BLACK, BLUE, GOLD, MUTED, TEXT, WHITE, _fmt_duration, _fmt_k, _font, _font_cjk,
-    _item_fallback_text, _map_label, _needs_cjk_font, _paste_contain, _safe_name, _team_badge_text,
+    _item_fallback_text, _needs_cjk_font, _paste_contain, _safe_name, _team_badge_text,
 )
 
 WIDE_SIZE = (1920, 960)
@@ -140,9 +140,14 @@ def _team_panel(image, y, height, left, logo, name, kills, won):
     _text(draw, badge, label, 22 if compact else 27, BLACK)
 
 
+def _series_labels(match):
+    number = display_game_number(match)
+    return [display_series_label(match), f"GAME {number}" if number else ""]
+
+
 def _match_meta(image, match, y, height):
     draw = ImageDraw.Draw(image)
-    labels = [display_series_label(match), _map_label(match).upper(), _fmt_duration(match.get("duration"))]
+    labels = [*_series_labels(match), _fmt_duration(match.get("duration"))]
     labels = [s for s in labels if s]
     if height < 60:
         _text(draw, (858, y, 1062, y + height), " | ".join(labels), 22)
@@ -352,7 +357,6 @@ def render_preview(match: dict) -> io.BytesIO:
         for idx, player in enumerate(picks):
             _draw_pick(image, player, left + 20 + idx * 174, 164, accent)
         _draw_bans(image, bans, left + 20, 860)
-    number = display_game_number(match)
-    metadata = [display_series_label(match), f"GAME {number}" if number else ""]
+    metadata = _series_labels(match)
     _text(draw, (44, 888, 1876, 948), "  /  ".join(filter(None, metadata)), 36, GOLD)
     return _png(image)

@@ -12,7 +12,7 @@ from PIL import Image
 
 import image_generator
 import storage
-from src.bot import posting
+from src.bot import main, posting
 from src.bot.telegram_sender import TelegramSender
 
 
@@ -26,6 +26,20 @@ class TemporaryState(unittest.TestCase):
 
 
 class StorageTests(TemporaryState):
+    def test_cli_restores_history_and_holds_lock_during_run(self):
+        storage.save_state({"sent_matches": [42]})
+        with (patch.object(main, "state", {}), patch.object(main, "setup_logging"),
+              patch.object(main, "validate_runtime_config", return_value=[]),
+              patch.object(main, "bot", object()), patch("sys.argv", ["bot.py", "--once"])):
+            async def cycle():
+                self.assertEqual(storage.delivery_status(main.state, 42, "result"), "sent")
+                with self.assertRaises(RuntimeError), storage.state_writer({}):
+                    self.fail("Second writer acquired the lock")
+
+            with patch.object(main, "check_and_post", side_effect=cycle) as run:
+                main.cli_main()
+                run.assert_awaited_once()
+
     def test_first_start_and_exclusive_writer(self):
         self.assertEqual(storage.load_state(), storage.DEFAULT_STATE)
         self.assertFalse(self.path.exists())
@@ -215,3 +229,26 @@ class ProductionCardDeliveryTests(TemporaryState, unittest.IsolatedAsyncioTestCa
         ))
         self.assertEqual(self.sent_sizes, [(1920, 960), (1920, 960)])
         self.assertEqual(self.send.await_count, 2)
+
+    async def test_preview_entry_points_record_the_series_after_delivery(self):
+        self.enterContext(patch.object(main, "state", self.state))
+        self.enterContext(patch.object(main, "POST_DELAY_SECONDS", 0))
+        self.enterContext(patch.object(main, "get_match_snapshot", return_value={}))
+        self.enterContext(patch.object(main, "post_match"))
+        for mid, entry in enumerate(("exact", "history", "recovery"), 81):
+            details = dict(self.details, match_id=mid, best_of=2, series_label="BO2",
+                           game_number=1, series_score={"radiant": 0, "dire": 0},
+                           score_includes_current=False)
+            with (self.subTest(entry=entry),
+                  patch.object(main, "_find_exact_match_summary", return_value=details),
+                  patch.object(main, "_build_preview_details", return_value=details),
+                  patch.object(main, "_build_historical_preview_details", return_value=details)):
+                if entry == "exact":
+                    await main.post_exact_preview(mid)
+                elif entry == "history":
+                    await main.post_historical_preview_and_result(details)
+                else:
+                    await main.maybe_post_recovery_preview(details)
+                record = storage.get_match_post_record(self.state, mid)["preview"]
+                self.assertEqual((record["best_of"], record["game_number"]), (2, 1))
+        self.assertEqual(self.send.await_count, 3)
