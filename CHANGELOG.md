@@ -1,14 +1,17 @@
 # Changelog
 
-Notable changes to DotaWatch, organized by release.
+All notable changes to DotaWatch are documented here.
 
-## 1.0.2 (2026-12-08)
+DotaWatch follows Semantic Versioning. Release notes are generated from
+Conventional Commits by semantic-release.
+
+## [1.0.2](https://github.com/abduk%61birov/dotawatch/compare/v1.0.1...v1.0.2) (2026-12-08)
 
 ### Fixed
 
 * finalize DotaWatch reliability and CI checks ([5e6be8c](https://github.com/abduk%61birov/dotawatch/commit/5e6be8c53a17c511f21a86564a3c4cab16a3a0f2))
 
-## 1.0.1 (2026-12-07)
+## [1.0.1](https://github.com/abduk%61birov/dotawatch/compare/v1.0.0...v1.0.1) (2026-12-07)
 
 ### Fixed
 

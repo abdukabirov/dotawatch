@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from urllib3.exceptions import InvalidHeader
+from urllib3.util import Retry
+
 from config import OPENDOTA_API_KEY, STATE_FILE, is_allowed_tier1_league
 from src.core import shared_http
 
@@ -19,6 +22,8 @@ OPENDOTA_LEAGUE_MATCHES = "https://api.opendota.com/api/leagues/{league_id}/matc
 OPENDOTA_LEAGUES = "https://api.opendota.com/api/leagues"
 
 OPENDOTA_429_COOLDOWN_SECONDS = int(os.getenv("OPENDOTA_429_COOLDOWN_SECONDS", "300"))
+OPENDOTA_TRANSIENT_COOLDOWN_SECONDS = 120
+OPENDOTA_REQUEST_TIMEOUT = (3, 10)
 OPENDOTA_PRO_MATCHES_TTL_SECONDS = int(os.getenv("OPENDOTA_PRO_MATCHES_TTL_SECONDS", "900"))
 OPENDOTA_LEAGUE_MATCHES_TTL_SECONDS = int(os.getenv("OPENDOTA_LEAGUE_MATCHES_TTL_SECONDS", "1800"))
 OPENDOTA_LEAGUES_TTL_SECONDS = int(os.getenv("OPENDOTA_LEAGUES_TTL_SECONDS", "86400"))
@@ -26,11 +31,10 @@ OPENDOTA_TEAM_TTL_SECONDS = int(os.getenv("OPENDOTA_TEAM_TTL_SECONDS", "86400"))
 OPENDOTA_PLAYER_TTL_SECONDS = int(os.getenv("OPENDOTA_PLAYER_TTL_SECONDS", "86400"))
 OPENDOTA_MATCH_404_RETRY_SECONDS = int(os.getenv("OPENDOTA_MATCH_404_RETRY_SECONDS", "300"))
 OPENDOTA_MATCH_ERROR_RETRY_SECONDS = int(os.getenv("OPENDOTA_MATCH_ERROR_RETRY_SECONDS", "180"))
-# Current cooldown is global across OpenDota endpoints. A future improvement can make this per-endpoint.
+# A quota applies to all endpoints; a transport error only affects one endpoint.
 _opendota_blocked_until = 0.0
-_opendota_last_status: dict[str, object] = {}
-_team_cache: dict[int, dict] = {}
-_player_cache: dict[int, dict] = {}
+_endpoint_cooldowns: dict[str, float] = {}
+_opendota_last_status: dict[str, dict] = {}
 _persistent_lookup_cache_loaded = False
 _persistent_lookup_cache: dict[str, dict[str, dict]] = {
     "teams": {},
@@ -57,8 +61,8 @@ def _load_persistent_lookup_cache() -> None:
     try:
         with path.open("r", encoding="utf-8-sig") as f:
             data = json.load(f)
-    except Exception as exc:
-        logger.warning("Could not load OpenDota lookup cache %s: %s", path, exc)
+    except (ValueError, OSError) as exc:
+        logger.warning("Could not load OpenDota lookup cache (%s)", type(exc).__name__)
         return
     if not isinstance(data, dict):
         return
@@ -84,8 +88,8 @@ def _save_persistent_lookup_cache() -> None:
         with tmp_path.open("w", encoding="utf-8") as f:
             json.dump(_persistent_lookup_cache, f, ensure_ascii=False, indent=2)
         tmp_path.replace(path)
-    except Exception as exc:
-        logger.warning("Could not save OpenDota lookup cache %s: %s", path, exc)
+    except (ValueError, OSError, TypeError) as exc:
+        logger.warning("Could not save OpenDota lookup cache (%s)", type(exc).__name__)
 
 
 def _cached_payload(kind: str, key: str | int, ttl_seconds: int) -> object | None:
@@ -93,8 +97,8 @@ def _cached_payload(kind: str, key: str | int, ttl_seconds: int) -> object | Non
     payload = _persistent_lookup_cache.get(kind, {}).get(str(key))
     if not isinstance(payload, dict):
         return None
-    updated_at = int(payload.get("updated_at") or 0)
-    if updated_at and int(time.time()) - updated_at <= ttl_seconds:
+    updated_at = payload.get("updated_at")
+    if type(updated_at) is int and 0 <= int(time.time()) - updated_at < ttl_seconds:
         return payload.get("data")
     return None
 
@@ -104,8 +108,10 @@ def _stale_payload(kind: str, key: str | int) -> tuple[object | None, int]:
     payload = _persistent_lookup_cache.get(kind, {}).get(str(key))
     if not isinstance(payload, dict):
         return None, 0
-    updated_at = int(payload.get("updated_at") or 0)
-    age_seconds = max(0, int(time.time()) - updated_at) if updated_at else 0
+    updated_at = payload.get("updated_at")
+    if type(updated_at) is not int or updated_at <= 0:
+        return None, 0
+    age_seconds = max(0, int(time.time()) - updated_at)
     return payload.get("data"), age_seconds
 
 
@@ -120,19 +126,10 @@ def _remember_payload(kind: str, key: str | int, data: object, max_items: int = 
 
 
 def _endpoint_name(url: str) -> str:
-    if "/proMatches" in url:
-        return "proMatches"
-    if "/live" in url:
-        return "live"
-    if "/matches/" in url:
-        return "matches"
-    if "/teams/" in url:
-        return "teams"
-    if "/players/" in url:
-        return "players"
-    if "/leagues/" in url:
-        return "leagues"
-    return "unknown"
+    path = urlsplit(url).path.removeprefix("/api/")
+    if path.startswith("leagues/") and path.endswith("/matches"):
+        return "league_matches"
+    return path.partition("/")[0] or "unknown"
 
 
 def _with_api_key(url: str) -> str:
@@ -151,6 +148,9 @@ def get_opendota_health() -> dict:
         "blocked": blocked_until > now,
         "blocked_until": int(blocked_until) if blocked_until > now else 0,
         "blocked_remaining_seconds": max(0, int(blocked_until - now)),
+        "endpoint_cooldowns": {
+            name: int(until) for name, until in _endpoint_cooldowns.items() if until > now
+        },
         "last_status": dict(_opendota_last_status),
     }
 
@@ -160,69 +160,73 @@ def _get_json(url: str):
 
     endpoint = _endpoint_name(url)
     now = time.time()
-    if _opendota_blocked_until > now:
+    blocked_until = max(_opendota_blocked_until, _endpoint_cooldowns.get(endpoint, 0))
+    safe_url = url.partition("?")[0]
+    if blocked_until > now:
         _opendota_last_status[endpoint] = {
             "status": "cooldown",
-            "url": url,
+            "url": safe_url,
             "time": int(now),
-            "blocked_until": int(_opendota_blocked_until),
+            "blocked_until": int(blocked_until),
         }
         logger.info(
             "OpenDota cooldown active for %ss; skipped %s",
-            int(_opendota_blocked_until - now),
+            int(blocked_until - now),
             endpoint,
         )
         return None
 
-    response = shared_http.get(_with_api_key(url), timeout=30)
-    if response is None:
-        _opendota_last_status[endpoint] = {
-            "status": "request_error",
-            "url": url,
-            "time": int(now),
-        }
-        logger.warning("OpenDota request failed for %s", url)
-        return None
-
-    if response.status_code != 200:
-        _opendota_last_status[endpoint] = {
-            "status": response.status_code,
-            "url": url,
+    response = shared_http.get(_with_api_key(url), timeout=OPENDOTA_REQUEST_TIMEOUT)
+    status_code = response.status_code if response is not None else None
+    if status_code != 200:
+        status = status_code if status_code is not None else "request_error"
+        endpoint_status = {
+            "status": status,
+            "url": safe_url,
             "time": int(time.time()),
         }
-        if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            try:
-                cooldown_seconds = int(retry_after) if retry_after else OPENDOTA_429_COOLDOWN_SECONDS
-            except ValueError:
-                cooldown_seconds = OPENDOTA_429_COOLDOWN_SECONDS
-            cooldown_seconds = max(60, min(cooldown_seconds, 10 * 60))
-            _opendota_blocked_until = time.time() + cooldown_seconds
-            _opendota_last_status[endpoint]["blocked_until"] = int(_opendota_blocked_until)
-            logger.warning(
-                "OpenDota returned HTTP 429 for %s; blocking OpenDota requests for %ss",
-                url,
-                cooldown_seconds,
-            )
+        _opendota_last_status[endpoint] = endpoint_status
+        if status_code == 429:
+            cooldown_seconds = max(60, min(OPENDOTA_429_COOLDOWN_SECONDS, 10 * 60))
+        elif status_code is None or 500 <= status_code < 600:
+            cooldown_seconds = OPENDOTA_TRANSIENT_COOLDOWN_SECONDS
+        else:
+            logger.warning("OpenDota returned HTTP %s for %s", status_code, endpoint)
             return None
-        logger.warning("OpenDota returned HTTP %s for %s", response.status_code, url)
+
+        if status_code in (429, 503):
+            try:
+                retry_after = Retry().get_retry_after(response)
+            except (InvalidHeader, ValueError, OverflowError):
+                retry_after = None
+            if retry_after is not None:
+                minimum = 60 if status_code == 429 else OPENDOTA_TRANSIENT_COOLDOWN_SECONDS
+                cooldown_seconds = max(minimum, retry_after)
+
+        until = time.time() + cooldown_seconds
+        if status_code == 429:
+            _opendota_blocked_until = until
+        else:
+            _endpoint_cooldowns[endpoint] = until
+        endpoint_status["blocked_until"] = int(until)
+        logger.warning("OpenDota unavailable for %s (%s); retrying after %ss", endpoint, status, cooldown_seconds)
         return None
 
     try:
         data = response.json()
         _opendota_last_status[endpoint] = {
             "status": 200,
-            "url": url,
+            "url": safe_url,
             "time": int(time.time()),
         }
         return data
     except ValueError:
         _opendota_last_status[endpoint] = {
             "status": "invalid_json",
-            "url": url,
+            "url": safe_url,
             "time": int(time.time()),
         }
-        logger.warning("OpenDota returned invalid JSON for %s", url)
+        logger.warning("OpenDota returned invalid JSON for %s", endpoint)
         return None
 
 
@@ -230,7 +234,7 @@ def get_leagues() -> list[dict]:
     rows = _cached_payload("leagues", "latest", OPENDOTA_LEAGUES_TTL_SECONDS)
     if not isinstance(rows, list):
         rows = _get_json(OPENDOTA_LEAGUES) or []
-        if rows:
+        if isinstance(rows, list) and rows:
             _remember_payload("leagues", "latest", rows, max_items=1)
     return rows if isinstance(rows, list) else []
 
@@ -243,26 +247,38 @@ def get_recent_pro_matches(league_ids: set[int] | list[int], take: int = 50) -> 
     rows = _cached_payload("pro_matches", "latest", OPENDOTA_PRO_MATCHES_TTL_SECONDS)
     if not isinstance(rows, list):
         rows = _get_json(OPENDOTA_PRO_MATCHES) or []
-        if rows:
+        if isinstance(rows, list) and rows:
             _remember_payload("pro_matches", "latest", rows, max_items=1)
 
+    if not isinstance(rows, list):
+        return []
     matches = []
     for row in rows:
-        league_id = int(row.get("leagueid") or 0)
+        if not isinstance(row, dict):
+            continue
+        try:
+            league_id = int(row.get("leagueid") or 0)
+            match_id = int(row.get("match_id") or 0)
+            start_time = int(row.get("start_time") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
         league_name = row.get("league_name") or ""
         if league_id not in wanted and not is_allowed_tier1_league(league_id, league_name):
             continue
-        match_id = row.get("match_id")
-        if not match_id:
+        if match_id <= 0:
             continue
         matches.append(
             {
-                "match_id": int(match_id),
+                "match_id": match_id,
                 "leagueid": league_id,
                 "league_name": league_name,
-                "start_time": int(row.get("start_time") or 0),
+                "start_time": start_time,
                 "radiant_name": row.get("radiant_name") or "Radiant",
                 "dire_name": row.get("dire_name") or "Dire",
+                **{key: row[key] for key in (
+                    "series_id", "series_type", "radiant_team_id", "dire_team_id",
+                    "radiant_score", "dire_score", "radiant_win", "duration",
+                ) if key in row},
             }
         )
 
@@ -270,22 +286,32 @@ def get_recent_pro_matches(league_ids: set[int] | list[int], take: int = 50) -> 
     return matches[:take]
 
 
-def get_live_league_matches(league_ids: set[int] | list[int], take: int = 50) -> list[dict]:
+def get_live_league_matches(league_ids: set[int] | list[int], take: int = 50) -> list[dict] | None:
+    """None means no trustworthy live snapshot. Only a successful list can be empty."""
     wanted = {int(x) for x in league_ids}
     if not wanted:
         return []
 
-    rows = _get_json(OPENDOTA_LIVE) or []
+    rows = _get_json(OPENDOTA_LIVE)
+    if not isinstance(rows, list):
+        return None
+    try:
+        return _live_rows(rows, wanted, take)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("OpenDota live response contains invalid identifiers or statistics")
+        return None
 
+
+def _live_rows(rows: list, wanted: set[int], take: int) -> list[dict] | None:
     matches = []
     for row in rows:
+        if not isinstance(row, dict) or int(row.get("match_id") or 0) <= 0:
+            return None
         league_id = int(row.get("league_id") or 0)
         league_name = row.get("league_name") or row.get("league_name_raw") or row.get("league") or ""
         if league_id not in wanted and not is_allowed_tier1_league(league_id, league_name):
             continue
-        match_id = row.get("match_id")
-        if not match_id:
-            continue
+        match_id = row["match_id"]
         matches.append(
             {
                 "match_id": int(match_id),
@@ -297,8 +323,10 @@ def get_live_league_matches(league_ids: set[int] | list[int], take: int = 50) ->
                 "deactivate_time": int(row.get("deactivate_time") or 0),
                 "radiant_name": row.get("team_name_radiant") or "Radiant",
                 "dire_name": row.get("team_name_dire") or "Dire",
-                "radiant_score": int(row.get("radiant_score") or 0),
-                "dire_score": int(row.get("dire_score") or 0),
+                "radiant_score": int(row["radiant_score"]) if row.get("radiant_score") is not None else None,
+                "dire_score": int(row["dire_score"]) if row.get("dire_score") is not None else None,
+                "series_id": row.get("series_id"),
+                "series_type": row.get("series_type"),
                 "radiant_team_id": int(row.get("team_id_radiant") or 0),
                 "dire_team_id": int(row.get("team_id_dire") or 0),
                 "radiant_logo_id": str(row.get("team_logo_radiant") or "").strip(),
@@ -326,45 +354,41 @@ def get_match_snapshot(match_id: int) -> dict:
 
     data = _get_json(OPENDOTA_MATCH.format(match_id=match_id)) or {}
     status = (_opendota_last_status.get("matches") or {}).get("status")
-    if data:
+    if isinstance(data, dict) and data and str(data.get("match_id", match_id)) == str(match_id):
         _match_retry_after.pop(match_id, None)
         return data
     if status == 404:
         _match_retry_after[match_id] = now + OPENDOTA_MATCH_404_RETRY_SECONDS
-    elif status not in (200, None):
+    elif status not in (200, None, "cooldown"):
         _match_retry_after[match_id] = now + OPENDOTA_MATCH_ERROR_RETRY_SECONDS
     return {}
 
 
-def get_league_matches(league_id: int) -> list[dict]:
+def get_league_matches(league_id: int, *, refresh: bool = False) -> list[dict]:
     league_id = int(league_id or 0)
     if not league_id:
         return []
-    rows = _cached_payload("league_matches", league_id, OPENDOTA_LEAGUE_MATCHES_TTL_SECONDS)
+    rows = None if refresh else _cached_payload("league_matches", league_id, OPENDOTA_LEAGUE_MATCHES_TTL_SECONDS)
     if not isinstance(rows, list):
-        rows = _get_json(OPENDOTA_LEAGUE_MATCHES.format(league_id=league_id)) or []
-        if rows:
-            _remember_payload("league_matches", league_id, rows, max_items=100)
-    return rows if isinstance(rows, list) else []
+        rows = _get_json(OPENDOTA_LEAGUE_MATCHES.format(league_id=league_id))
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return []
+        _remember_payload("league_matches", league_id, rows, max_items=100)
+    return [dict(row) for row in rows if isinstance(row, dict)]
 
 
 def get_team_info(team_id: int) -> dict:
     team_id = int(team_id or 0)
     if not team_id:
         return {}
-    _load_persistent_lookup_cache()
-    if team_id in _team_cache:
-        return dict(_team_cache[team_id])
     cached = _cached_payload("teams", team_id, OPENDOTA_TEAM_TTL_SECONDS)
     if isinstance(cached, dict):
-        _team_cache[team_id] = dict(cached)
         return dict(cached)
     data = _get_json(OPENDOTA_TEAM.format(team_id=team_id)) or {}
-    if not data:
+    if not isinstance(data, dict) or not data or str(data.get("team_id", team_id)) != str(team_id):
         stale, age_seconds = _stale_payload("teams", team_id)
         if isinstance(stale, dict) and stale:
             logger.warning("Using stale cached team info for team_id=%s, age=%ss", team_id, age_seconds)
-            _team_cache[team_id] = dict(stale)
             return dict(stale)
         return {}
     payload = {
@@ -373,33 +397,29 @@ def get_team_info(team_id: int) -> dict:
         "tag": data.get("tag") or "",
         "logo_url": data.get("logo_url") or "",
     }
-    _team_cache[team_id] = payload
     _remember_payload("teams", team_id, payload, max_items=3000)
     return dict(payload)
 
 
 def clear_opendota_memory_cache() -> None:
-    _team_cache.clear()
-    _player_cache.clear()
+    global _persistent_lookup_cache_loaded
+    _persistent_lookup_cache_loaded = False
+    for bucket in _persistent_lookup_cache.values():
+        bucket.clear()
 
 
 def get_player_info(account_id: int) -> dict:
     account_id = int(account_id or 0)
     if not account_id:
         return {}
-    _load_persistent_lookup_cache()
-    if account_id in _player_cache:
-        return dict(_player_cache[account_id])
     cached = _cached_payload("players", account_id, OPENDOTA_PLAYER_TTL_SECONDS)
     if isinstance(cached, dict):
-        _player_cache[account_id] = dict(cached)
         return dict(cached)
     data = _get_json(OPENDOTA_PLAYER.format(account_id=account_id)) or {}
-    if not data:
+    if not isinstance(data, dict) or not isinstance(data.get("profile"), dict):
         stale, age_seconds = _stale_payload("players", account_id)
         if isinstance(stale, dict) and stale:
             logger.warning("Using stale cached player info for account_id=%s, age=%ss", account_id, age_seconds)
-            _player_cache[account_id] = dict(stale)
             return dict(stale)
         return {}
     profile = data.get("profile") or {}
@@ -409,6 +429,5 @@ def get_player_info(account_id: int) -> dict:
         "name": profile.get("name") or "",
         "steamid": profile.get("steamid") or "",
     }
-    _player_cache[account_id] = payload
     _remember_payload("players", account_id, payload, max_items=3000)
     return dict(payload)

@@ -38,48 +38,64 @@ def _fit_team_names(radiant_name: str, dire_name: str, budget: int = 46) -> tupl
     return _plain(radiant, radiant_limit), _plain(dire, dire_limit)
 
 
-def _winner_side(match: dict):
-    if match.get("radiant_win") is not None:
-        return bool(match.get("radiant_win"))
-    radiant_score = int(match.get("radiant_score") or 0)
-    dire_score = int(match.get("dire_score") or 0)
-    return radiant_score > dire_score
+def _winner_side(match: dict) -> bool:
+    winner = match.get("radiant_win")
+    if type(winner) is not bool:
+        raise ValueError("Unconfirmed match winner")
+    return winner
+
+
+def display_series_label(match: dict) -> str:
+    best_of = match.get("best_of")
+    if type(best_of) is int and best_of in (1, 3, 5):
+        return f"BO{best_of}"
+    label = str(match.get("series_label") or "").upper()
+    return label if label in ("BO1", "BO3", "BO5") else ""
+
+
+def series_context_is_reliable(match: dict) -> bool:
+    best_of = match.get("best_of")
+    number = match.get("game_number")
+    wins = match.get("series_score")
+    if best_of not in (3, 5) or type(number) is not int or not 1 <= number <= best_of:
+        return False
+    if not isinstance(wins, dict):
+        return False
+    r, d = wins.get("radiant"), wins.get("dire")
+    if any(type(value) is not int or value < 0 for value in (r, d)):
+        return False
+    after = match.get("score_includes_current", False)
+    if type(after) is not bool or r + d != number - 1 + int(after):
+        return False
+    # No team can have clinched the series before this map.
+    limit = best_of // 2
+    if not after:
+        return max(r, d) <= limit
+    winner = match.get("radiant_win")
+    if type(winner) is bool:
+        return 0 <= r - int(winner) <= limit and 0 <= d - int(not winner) <= limit
+    return max(r, d) <= limit + 1
+
+
+def display_game_number(match: dict) -> int | None:
+    if match.get("series_reliable") is False or not series_context_is_reliable(match):
+        return None
+    return match["game_number"]
 
 
 def _series_meta_line(match: dict) -> str:
     parts = []
     if match.get("is_grand_final"):
         parts.append("Grand Final")
-    if match.get("series_label"):
-        parts.append(str(match.get("series_label")))
+    label = display_series_label(match)
+    if label:
+        parts.append(label)
 
     game_line = _game_line(match)
     if game_line:
         parts.append(game_line)
 
     return " | ".join(parts)
-
-
-def _series_is_complete(match: dict) -> bool:
-    best_of = int(match.get("best_of") or 0)
-    if best_of <= 1:
-        return True
-    series_score = match.get("series_score") or {}
-    radiant_series = int(series_score.get("radiant", 0))
-    dire_series = int(series_score.get("dire", 0))
-    wins_needed = best_of // 2 + 1
-    return radiant_series >= wins_needed or dire_series >= wins_needed
-
-
-def _series_score_line(match: dict) -> str:
-    if not match.get("game_number"):
-        return ""
-    series_score = _display_series_score(match)
-    if series_score is None:
-        return ""
-    radiant_series = int(series_score.get("radiant", 0))
-    dire_series = int(series_score.get("dire", 0))
-    return f"<b>Series:</b> {radiant_series} - {dire_series}"
 
 
 def _preview_matchup_line(radiant_name: str, dire_name: str, match: dict) -> str:
@@ -93,39 +109,17 @@ def _preview_matchup_line(radiant_name: str, dire_name: str, match: dict) -> str
 
 
 def _display_series_score(match: dict) -> dict | None:
-    if not match.get("game_number"):
-        return None
-    best_of = int(match.get("best_of") or 0)
-    label = str(match.get("series_label") or "").strip().lower()
-    if best_of <= 1 and not label.startswith("bo"):
-        return None
-    series_score = match.get("series_score")
-    if not isinstance(series_score, dict):
-        return None
-    radiant = int(series_score.get("radiant") or 0)
-    dire = int(series_score.get("dire") or 0)
-    expected_total = int(match["game_number"]) if match.get("score_includes_current") else int(match["game_number"]) - 1
-    if radiant < 0 or dire < 0 or radiant + dire != expected_total:
-        return None
-    return {"radiant": radiant, "dire": dire}
+    return match["series_score"] if display_game_number(match) is not None else None
 
 
 def _series_tag(match: dict) -> str:
-    best_of = int(match.get("best_of") or 0)
-    if best_of > 1:
-        return f"[bo{best_of}]"
-    if best_of == 1:
-        return "[bo1]"
-    label = str(match.get("series_label") or "").strip().lower()
-    if label.startswith("bo"):
-        return f"[{label}]"
-    return ""
+    label = display_series_label(match)
+    return f"[{label.lower()}]" if label else ""
 
 
 def _game_line(match: dict) -> str:
-    if _display_series_score(match) is not None:
-        return f"Game {int(match['game_number'])}"
-    return ""
+    number = display_game_number(match)
+    return f"Game {number}" if number is not None else ""
 
 
 def build_result_caption(match: dict) -> str:
@@ -133,14 +127,12 @@ def build_result_caption(match: dict) -> str:
     league_name = resolve_tier1_league_name(league_id, match.get("league_name") or LEAGUE_NAMES.get(league_id, ""))
     radiant_name = match.get("radiant_name") or "Radiant"
     dire_name = match.get("dire_name") or "Dire"
-    radiant_score = int(match.get("radiant_score") or 0)
-    dire_score = int(match.get("dire_score") or 0)
+    radiant_score, dire_score = match.get("radiant_score"), match.get("dire_score")
+    if any(type(score) is not int or score < 0 for score in (radiant_score, dire_score)):
+        raise ValueError("Unconfirmed kills score")
     radiant_win = _winner_side(match)
 
     winner = radiant_name if radiant_win else dire_name
-    loser = dire_name if radiant_win else radiant_name
-    winner_score = radiant_score if radiant_win else dire_score
-    loser_score = dire_score if radiant_win else radiant_score
 
     duration_sec = int(match.get("duration") or 0)
     minutes, seconds = divmod(duration_sec, 60)
@@ -163,7 +155,7 @@ def build_result_caption(match: dict) -> str:
         lines.append(_e(game_line, 24))
     lines.append("")
     lines.append(f"<b>Winner:</b> {_b(winner, 30)}")
-    lines.append(f"<b>Score:</b> {winner_score} - {loser_score}")
+    lines.append(f"<b>Score:</b> {radiant_score} - {dire_score}")
     lines.append(f"<b>Time:</b> {duration}")
     return "\n".join(lines)
 

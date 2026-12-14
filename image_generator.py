@@ -2,13 +2,16 @@ import hashlib
 import io
 import re
 import unicodedata
+from functools import lru_cache
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
 
-Image.MAX_IMAGE_PIXELS = 20_000_000
+from formatter import display_game_number, display_series_label
+
+MAX_IMAGE_PIXELS = 8_000_000
 
 IMG_W_RESULT = 1920
 IMG_H_RESULT = 1080
@@ -34,13 +37,12 @@ BLACK = ImageColor.getrgb("#071014")
 ASSET_HEROES = Path("hero_portraits")
 ASSET_LOGOS = Path("team_logos")
 ASSET_ITEMS = Path("item_icons")
-ASSET_FONTS = Path("assets/fonts")
-for asset_dir in (ASSET_HEROES, ASSET_LOGOS, ASSET_ITEMS):
-    asset_dir.mkdir(exist_ok=True)
+ASSET_FONTS = Path(__file__).resolve().parent / "assets" / "fonts"
 
 MAX_REMOTE_IMAGE_BYTES = 8 * 1024 * 1024
 
 
+@lru_cache(maxsize=96)
 def _font(size: int, bold: bool = False, condensed: bool = False):
     candidates = []
     if condensed and bold:
@@ -86,6 +88,7 @@ def _font(size: int, bold: bool = False, condensed: bool = False):
     return ImageFont.load_default()
 
 
+@lru_cache(maxsize=48)
 def _font_cjk(size: int, bold: bool = False):
     candidates = []
     if bold:
@@ -178,20 +181,22 @@ def _fit_font(draw, text, fonts, width):
 
 
 def _fmt_k(value):
-    value = int(value or 0)
+    if value is None:
+        return "—"
+    value = int(value)
     return f"{value / 1000:.1f}k" if value >= 1000 else str(value)
 
 
 def _fmt_duration(seconds):
-    minutes, seconds = divmod(int(seconds or 0), 60)
+    if seconds is None:
+        return "—"
+    minutes, seconds = divmod(int(seconds), 60)
     return f"{minutes}:{seconds:02d}"
 
 
 def _map_label(match: dict) -> str:
-    if match.get("series_reliable") is not True:
-        return ""
-    game_number = int(match.get("game_number") or 0)
-    return f"Map {game_number}" if game_number > 0 else ""
+    game_number = display_game_number(match)
+    return f"Map {game_number}" if game_number else ""
 
 
 def _safe_name(text):
@@ -227,34 +232,48 @@ def _gradient(img):
 
 def _is_allowed_image_url(url: str) -> bool:
     try:
-        parsed = urlparse(str(url or "").strip())
-    except Exception:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        if parsed.scheme != "https" or parsed.username or parsed.password or parsed.port not in (None, 443):
+            return False
+    except ValueError:
         return False
-
-    if parsed.scheme != "https" or not parsed.hostname:
-        return False
-    if parsed.username or parsed.password:
-        return False
-    return True
+    return host in {"steamcdn-a.akamaihd.net", "steamusercontent-a.akamaihd.net"} or host.endswith(
+        (".steamstatic.com", ".steamusercontent.com", ".stratz.com", ".opendota.com")
+    )
 
 
 def _download_image(url: str) -> bytes | None:
     try:
-        response = requests.get(url, timeout=15, stream=True)
-        if response.status_code != 200:
-            return None
-
-        chunks = []
-        total = 0
-        for chunk in response.iter_content(chunk_size=64 * 1024):
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > MAX_REMOTE_IMAGE_BYTES:
+        for _ in range(3):
+            if not _is_allowed_image_url(url):
                 return None
-            chunks.append(chunk)
-        return b"".join(chunks)
-    except Exception:
+            with requests.get(url, timeout=(3, 6), stream=True, allow_redirects=False) as response:
+                if response.is_redirect:
+                    url = urljoin(url, response.headers["Location"])
+                    continue
+                if response.status_code != 200:
+                    return None
+                data = bytearray()
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if len(data) + len(chunk) > MAX_REMOTE_IMAGE_BYTES:
+                        return None
+                    data.extend(chunk)
+                return bytes(data)
+    except requests.RequestException:
+        return None
+    return None
+
+
+def _decode_image(source):
+    try:
+        with Image.open(source) as image:
+            width, height = image.size
+            if width * height > MAX_IMAGE_PIXELS:
+                return None
+            image.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            return image.convert("RGBA")
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError, Image.DecompressionBombWarning):
         return None
 
 
@@ -263,20 +282,19 @@ def _fetch_png(url: str, cache_dir: Path):
         return None
     digest = hashlib.sha1(url.encode("utf-8")).hexdigest()
     path = cache_dir / f"{digest}.png"
-    if path.exists():
-        try:
-            return Image.open(path).convert("RGBA")
-        except Exception:
-            pass
-    try:
-        image_bytes = _download_image(url)
-        if image_bytes:
-            image = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
-            image.save(path)
+    if path.is_file():
+        image = _decode_image(path)
+        if image is not None:
             return image
-    except Exception:
-        return None
-    return None
+    data = _download_image(url)
+    image = _decode_image(io.BytesIO(data)) if data else None
+    if image:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            image.save(path)
+        except OSError:
+            pass  # Read-only or full caches must not suppress a valid in-memory asset.
+    return image
 
 
 def _hero_image(hero_short_name: str):
@@ -359,7 +377,7 @@ def _remove_flat_logo_background(image):
                 pixels[x, y] = (r, g, b, 0)
             elif distance <= 72:
                 pixels[x, y] = (r, g, b, int(a * (distance - 48) / 24))
-    return logo
+    return logo if logo.getbbox() else image
 
 
 def _hero_focus(hero_short_name: str, mode: str = "default") -> tuple[float, float]:
@@ -398,7 +416,10 @@ def _paste_contain(base, image, box, padding=0):
         return False
     x1, y1, x2, y2 = box
     target = (max(1, x2 - x1 - padding * 2), max(1, y2 - y1 - padding * 2))
-    fitted = ImageOps.contain(image.convert("RGBA"), target, Image.Resampling.LANCZOS)
+    width, height = image.size
+    scale = min(target[0] / width, target[1] / height)
+    size = max(1, round(width * scale)), max(1, round(height * scale))
+    fitted = image.convert("RGBA").resize(size, Image.Resampling.LANCZOS)
     pos = (x1 + (x2 - x1 - fitted.width) // 2, y1 + (y2 - y1 - fitted.height) // 2)
     base.paste(fitted, pos, fitted)
     return True
@@ -664,7 +685,7 @@ def _fit_result_value_font(draw, value: str, font, width: int):
 
 def _draw_result_cell_text(draw, cols: dict, widths: dict, key: str, y: int, text: str, font, fill):
     width = widths.get(key, 40)
-    value = str(text)
+    value = "—" if text is None else str(text)
     if key in {"gpm", "xpm", "dmg", "heal", "tower", "net", "lh_dn"}:
         value, font = _fit_result_value_font(draw, value, font, width)
     else:
@@ -798,9 +819,9 @@ def _draw_result_team(base, draw, team_name, score, players, logo, y, accent, st
             for key in ("k", "d", "a", "net"):
                 _draw_result_cell_text(draw, cols, header_widths, key, stat_y, "-", FONT_RESULT_STAT, MUTED)
         else:
-            _draw_result_cell_text(draw, cols, header_widths, "k", stat_y, str(player.get("kills", 0)), FONT_RESULT_STAT, WHITE)
-            _draw_result_cell_text(draw, cols, header_widths, "d", stat_y, str(player.get("deaths", 0)), FONT_RESULT_STAT, WHITE)
-            _draw_result_cell_text(draw, cols, header_widths, "a", stat_y, str(player.get("assists", 0)), FONT_RESULT_STAT, WHITE)
+            _draw_result_cell_text(draw, cols, header_widths, "k", stat_y, str(player["kills"]) if player.get("kills") is not None else "—", FONT_RESULT_STAT, WHITE)
+            _draw_result_cell_text(draw, cols, header_widths, "d", stat_y, str(player["deaths"]) if player.get("deaths") is not None else "—", FONT_RESULT_STAT, WHITE)
+            _draw_result_cell_text(draw, cols, header_widths, "a", stat_y, str(player["assists"]) if player.get("assists") is not None else "—", FONT_RESULT_STAT, WHITE)
             _draw_result_cell_text(draw, cols, header_widths, "net", stat_y, _fmt_k(player.get("net_worth")), FONT_RESULT_STAT, GOLD)
 
         _draw_item_slots(base, draw, player.get("items") or [], [cols["items"], y1 + 5, cols["items"] + 300, y2 - 5], cols=6)
@@ -815,10 +836,12 @@ def _draw_result_team(base, draw, team_name, score, players, logo, y, accent, st
         else:
             heal = int(player.get("hero_healing") or 0)
             tower = int(player.get("tower_damage") or 0)
-            lh_dn = f"{int(player.get('last_hits') or 0)}/{int(player.get('denies') or 0)}"
+            last_hits = player.get("last_hits")
+            denies = player.get("denies")
+            lh_dn = f"{last_hits if last_hits is not None else '—'}/{denies if denies is not None else '—'}"
             _draw_result_cell_text(draw, cols, header_widths, "lh_dn", stat_y, lh_dn, FONT_RESULT_STAT, TEXT)
-            _draw_result_cell_text(draw, cols, header_widths, "gpm", stat_y, str(player.get("gold_per_min", 0)), FONT_RESULT_STAT, TEXT)
-            _draw_result_cell_text(draw, cols, header_widths, "xpm", stat_y, str(player.get("xp_per_min", 0)), FONT_RESULT_STAT, TEXT)
+            _draw_result_cell_text(draw, cols, header_widths, "gpm", stat_y, str(player["gold_per_min"]) if player.get("gold_per_min") is not None else "—", FONT_RESULT_STAT, TEXT)
+            _draw_result_cell_text(draw, cols, header_widths, "xpm", stat_y, str(player["xp_per_min"]) if player.get("xp_per_min") is not None else "—", FONT_RESULT_STAT, TEXT)
             _draw_result_cell_text(draw, cols, header_widths, "dmg", stat_y, _fmt_k(player.get("hero_damage")), FONT_RESULT_STAT, RED)
             _draw_result_cell_text(draw, cols, header_widths, "heal", stat_y, _fmt_k(heal) if heal else "-", FONT_RESULT_STAT, GREEN if heal else MUTED)
             _draw_result_cell_text(draw, cols, header_widths, "tower", stat_y, _fmt_k(tower) if tower else "-", FONT_RESULT_STAT, BLUE if tower else MUTED)
@@ -838,8 +861,8 @@ def generate_match_preview_image(match: dict) -> io.BytesIO:
     radiant = [p for p in players if p.get("isRadiant")]
     dire = [p for p in players if not p.get("isRadiant")]
     bans = match.get("bans") or []
-    radiant_bans = [b for b in bans if b.get("is_radiant")][:7]
-    dire_bans = [b for b in bans if not b.get("is_radiant")][:7]
+    radiant_bans = [b for b in bans if b.get("is_radiant")]
+    dire_bans = [b for b in bans if not b.get("is_radiant")]
     radiant_logo = _team_logo(((match.get("radiant_team") or {}).get("logo_url")))
     dire_logo = _team_logo(((match.get("dire_team") or {}).get("logo_url")))
 
@@ -888,6 +911,10 @@ def generate_match_preview_image(match: dict) -> io.BytesIO:
 
 
 def generate_match_result_image(match: dict) -> io.BytesIO:
+    if type(match.get("radiant_win")) is not bool:
+        raise ValueError("Result requires a confirmed winner")
+    if any(type(match.get(key)) is not int or match[key] < 0 for key in ("radiant_score", "dire_score")):
+        raise ValueError("Result requires both kill totals")
     img = Image.new("RGB", (IMG_W_RESULT, IMG_H_RESULT), BG_TOP)
     _gradient(img)
     draw = ImageDraw.Draw(img)
@@ -895,9 +922,9 @@ def generate_match_result_image(match: dict) -> io.BytesIO:
     league_name = match.get("league_name") or "Tournament"
     radiant_name = match.get("radiant_name") or "Radiant"
     dire_name = match.get("dire_name") or "Dire"
-    radiant_score = int(match.get("radiant_score") or 0)
-    dire_score = int(match.get("dire_score") or 0)
-    radiant_win = bool(match.get("radiant_win")) if match.get("radiant_win") is not None else radiant_score > dire_score
+    radiant_score = match["radiant_score"]
+    dire_score = match["dire_score"]
+    radiant_win = match["radiant_win"]
     duration = _fmt_duration(match.get("duration") or 0)
     map_label = _map_label(match)
     players = match.get("players") or []

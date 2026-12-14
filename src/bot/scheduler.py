@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -21,6 +22,7 @@ async def run_interval_scheduler(
         trigger="interval",
         minutes=interval_minutes,
         id=job_id,
+        next_run_time=datetime.now(timezone.utc),
         max_instances=1,
         coalesce=True,
         misfire_grace_time=60,
@@ -28,11 +30,10 @@ async def run_interval_scheduler(
     scheduler.start()
     logger.info("Scheduler started. Checking every %s minutes.", interval_minutes)
 
-    await job()
-
     try:
         while True:
             await asyncio.sleep(60)
     except (KeyboardInterrupt, SystemExit):
         logger.info("Bot stopped.")
+    finally:
         scheduler.shutdown()

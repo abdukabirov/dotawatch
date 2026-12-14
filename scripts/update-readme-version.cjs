@@ -6,12 +6,12 @@ function updateReadmeVersion(readme, version) {
     throw new Error(`Invalid semantic version: ${version}`);
   }
 
-  const versionLine = /^Current version: `[^`]+`$/m;
+  const versionLine = /^([ \t]*<strong>Version )[^<\r\n]+(<\/strong>[ \t]*)$/m;
   const matches = readme.match(new RegExp(versionLine.source, "gm")) || [];
   if (matches.length !== 1) {
-    throw new Error("README.md must contain exactly one Current version line.");
+    throw new Error("README.md must contain exactly one version marker.");
   }
-  return readme.replace(versionLine, `Current version: \`${version}\``);
+  return readme.replace(versionLine, (_line, prefix, suffix) => `${prefix}${version}${suffix}`);
 }
 
 if (require.main === module) {

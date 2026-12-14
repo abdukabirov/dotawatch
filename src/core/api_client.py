@@ -50,6 +50,10 @@ class APIClient:
         adapter = HTTPAdapter(max_retries=retry, pool_connections=8, pool_maxsize=16)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
+        # These providers handle cooldowns (including Retry-After) themselves.
+        session.mount("https://api.opendota.com/", HTTPAdapter(max_retries=0))
+        session.mount("https://api.stratz.com/", HTTPAdapter(max_retries=0))
+        session.mount("https://api.steampowered.com/", HTTPAdapter(max_retries=0))
         return session
 
     def close(self) -> None:
@@ -79,15 +83,15 @@ class APIClient:
                 return None
             content_type = response.headers.get("content-type", "")
             if response.status_code in {401, 403} and "text/html" in content_type:
-                logger.warning("API blocked by HTML challenge: %s", url)
+                logger.warning("API blocked by HTML challenge")
                 return None
             response.raise_for_status()
             return response.json()
         except ValueError:
-            logger.warning("API returned non-JSON response: %s", url)
+            logger.warning("API returned non-JSON response")
             return None
         except Exception as exc:
-            logger.warning("API request failed for %s: %s", url, exc)
+            logger.warning("API %s request failed (%s)", method.upper(), type(exc).__name__)
             return None
 
     def request_sync(
@@ -111,7 +115,7 @@ class APIClient:
                 timeout=timeout or self.timeout,
             )
         except Exception as exc:
-            logger.warning("API request failed for %s: %s", url, exc)
+            logger.warning("API %s request failed (%s)", method.upper(), type(exc).__name__)
             return None
 
     async def get(
@@ -124,7 +128,7 @@ class APIClient:
     ) -> Any | None:
         cache_key = self.cache.build_key(url, params=params)
         if use_cache:
-            cached = self.cache.get(cache_key)
+            cached = await asyncio.to_thread(self.cache.get, cache_key)
             if cached is not None:
                 return cached
         data = await asyncio.to_thread(
@@ -135,7 +139,7 @@ class APIClient:
             headers=headers,
         )
         if use_cache and data is not None:
-            self.cache.set(cache_key, data)
+            await asyncio.to_thread(self.cache.set, cache_key, data)
         return data
 
     async def post(
@@ -148,7 +152,7 @@ class APIClient:
     ) -> Any | None:
         cache_key = self.cache.build_key(url, body=json_body)
         if use_cache:
-            cached = self.cache.get(cache_key)
+            cached = await asyncio.to_thread(self.cache.get, cache_key)
             if cached is not None:
                 return cached
         data = await asyncio.to_thread(
@@ -159,5 +163,5 @@ class APIClient:
             headers=headers,
         )
         if use_cache and data is not None:
-            self.cache.set(cache_key, data)
+            await asyncio.to_thread(self.cache.set, cache_key, data)
         return data

@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+from datetime import timedelta
 
 from telegram import Bot
 from telegram.constants import ParseMode
-from telegram.error import NetworkError, RetryAfter, TimedOut
+from telegram.error import RetryAfter
 
 from src.config.settings import settings
 
@@ -33,14 +34,12 @@ class TelegramSender:
                     parse_mode=ParseMode.HTML,
                 )
             except RetryAfter as exc:
-                delay = int(getattr(exc, "retry_after", 5) or 5) + 1
-                logger.warning("Telegram flood control. Retry %s/%s in %ss.", attempt, self.retries, delay)
-                await asyncio.sleep(delay)
-            except (TimedOut, NetworkError) as exc:
-                if attempt >= self.retries:
+                # Only a confirmed refusal is safe to retry. A timeout may mean delivery.
+                wait = exc.retry_after
+                delay = int(wait.total_seconds() if isinstance(wait, timedelta) else wait) + 1
+                if attempt >= self.retries or delay > 30:
                     raise
-                delay = 2 * attempt
-                logger.warning("Telegram send failed (%s). Retry %s/%s in %ss.", exc, attempt, self.retries, delay)
+                logger.warning("Telegram flood control. Retry %s/%s in %ss.", attempt, self.retries, delay)
                 await asyncio.sleep(delay)
 
         raise RuntimeError("Telegram send failed after retries.")

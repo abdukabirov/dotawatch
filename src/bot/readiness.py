@@ -10,23 +10,35 @@ logger = logging.getLogger(__name__)
 
 def has_complete_draft(details: dict) -> bool:
     players = details.get("players") or []
-    radiant_count = sum(1 for player in players if player.get("isRadiant") and player.get("hero_id"))
-    dire_count = sum(1 for player in players if not player.get("isRadiant") and player.get("hero_id"))
-    return radiant_count >= 5 and dire_count >= 5
+    if len(players) != 10 or any(type(p.get("isRadiant")) is not bool for p in players):
+        return False
+    ids = {int(p.get("hero_id") or 0) for p in players}
+    return len(ids) == 10 and min(ids) > 0 and sum(p["isRadiant"] for p in players) == 5
 
 
 def has_enough_bans(details: dict) -> bool:
-    return len(details.get("bans") or []) >= MIN_PREVIEW_BANS
+    bans = details.get("bans") or []
+    if len(bans) < MIN_PREVIEW_BANS:
+        return False
+    if any(type(b.get("is_radiant")) is not bool for b in bans):
+        return False
+    picks = {int(p.get("hero_id") or 0) for p in details.get("players") or []}
+    ids = {int(b.get("hero_id") or 0) for b in bans}
+    if len(ids) != len(bans) or picks & ids or any(hero <= 0 for hero in ids):
+        return False
+    return True
 
 
 def snapshot_has_final_result(snapshot: dict) -> bool:
-    if not snapshot:
+    if not snapshot or type(snapshot.get("radiant_win")) is not bool:
         return False
-    if snapshot.get("radiant_win") is None:
-        return False
-    if int(snapshot.get("duration") or 0) <= 0:
-        return False
-    return bool(snapshot.get("players") or [])
+    return int(snapshot.get("duration") or 0) > 0 and bool(snapshot.get("players"))
+
+
+def result_ready(details: dict) -> bool:
+    return (snapshot_has_final_result(details) and has_complete_draft(details)
+            and all(type(details.get(key)) is int and details[key] >= 0
+                    for key in ("radiant_score", "dire_score")))
 
 
 def result_asset_gaps(details: dict) -> tuple[list[str], list[str], list[str]]:
@@ -50,7 +62,7 @@ def result_asset_gaps(details: dict) -> tuple[list[str], list[str], list[str]]:
     return missing_neutral, missing_neutral_icon, missing_buff_icon
 
 
-def log_result_asset_quality(match_id: int, details: dict) -> None:
+def log_result_asset_quality(match_id: int, details: dict) -> bool:
     players = details.get("players") or []
     missing_neutral, missing_neutral_icon, missing_buff_icon = result_asset_gaps(details)
     logger.info(
@@ -69,3 +81,4 @@ def log_result_asset_quality(match_id: int, details: dict) -> None:
             missing_neutral_icon[:10],
             missing_buff_icon[:10],
         )
+    return not (missing_neutral or missing_neutral_icon or missing_buff_icon)

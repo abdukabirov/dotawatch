@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from hashlib import md5
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 
@@ -12,20 +13,22 @@ class CacheManager:
         self.cache_dir = cache_dir
         self.ttl = timedelta(seconds=int(ttl_seconds))
         self.cache_file = self.cache_dir / "api_cache.json"
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._data: dict[str, dict[str, Any]] = {}
+        self._lock = RLock()
         self._load()
 
     def _load(self) -> None:
         if not self.cache_file.exists():
             return
         try:
-            self._data = json.loads(self.cache_file.read_text(encoding="utf-8"))
+            data = json.loads(self.cache_file.read_text(encoding="utf-8"))
+            self._data = data if isinstance(data, dict) else {}
         except Exception:
             self._data = {}
 
     def _save(self) -> None:
         try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
             tmp_file = self.cache_file.with_suffix(self.cache_file.suffix + ".tmp")
             tmp_file.write_text(
                 json.dumps(self._data, ensure_ascii=False, indent=2),
@@ -45,34 +48,37 @@ class CacheManager:
         return md5(raw.encode("utf-8")).hexdigest()
 
     def get(self, key: str) -> Any | None:
-        payload = self._data.get(key)
-        if not isinstance(payload, dict):
-            return None
-        stamp = payload.get("timestamp")
-        if not isinstance(stamp, str) or not stamp:
-            return None
-        try:
-            ts = datetime.fromisoformat(stamp)
-        except ValueError:
-            return None
-        if ts.tzinfo is None:
-            return None
-        if datetime.now(timezone.utc) - ts > self.ttl:
-            self._data.pop(key, None)
-            return None
-        return payload.get("data")
+        with self._lock:
+            payload = self._data.get(key)
+            if not isinstance(payload, dict):
+                return None
+            stamp = payload.get("timestamp")
+            if not isinstance(stamp, str) or not stamp:
+                return None
+            try:
+                ts = datetime.fromisoformat(stamp)
+            except ValueError:
+                return None
+            if ts.tzinfo is None:
+                return None
+            if datetime.now(timezone.utc) - ts > self.ttl:
+                self._data.pop(key, None)
+                return None
+            return payload.get("data")
 
     def set(self, key: str, data: Any) -> None:
-        self._data[key] = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "data": data,
-        }
-        self._save()
+        with self._lock:
+            self._data[key] = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "data": data,
+            }
+            self._save()
 
     def clear(self) -> None:
-        self._data = {}
-        try:
-            if self.cache_file.exists():
-                self.cache_file.unlink()
-        except OSError:
-            return
+        with self._lock:
+            self._data = {}
+            try:
+                if self.cache_file.exists():
+                    self.cache_file.unlink()
+            except OSError:
+                return

@@ -99,7 +99,7 @@ def get_live_league_games() -> list[dict]:
             "time": int(time.time()),
             "blocked_until": int(_steam_blocked_until) if cooldown_seconds else 0,
         }
-        logger.warning("Steam live returned HTTP %s: %s", response.status_code, _redact_steam_key(response.text[:200]))
+        logger.warning("Steam live returned HTTP %s", response.status_code)
         return []
 
     try:

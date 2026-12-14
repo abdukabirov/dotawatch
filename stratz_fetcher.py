@@ -1,6 +1,9 @@
 import logging
-from functools import lru_cache
 import time
+from copy import deepcopy
+
+from urllib3.exceptions import InvalidHeader
+from urllib3.util import Retry
 
 from config import STRATZ_TOKEN, TIER1_LEAGUES, is_allowed_tier1_league
 from src.core import shared_http
@@ -12,6 +15,11 @@ DOTACONSTANTS_HEROES = "https://raw.githubusercontent.com/odota/dotaconstants/ma
 DOTACONSTANTS_ITEMS = "https://raw.githubusercontent.com/odota/dotaconstants/master/build/items.json"
 STRATZ_MIN_INTERVAL_SECONDS = 0.25
 STRATZ_BLOCK_COOLDOWN_SECONDS = 300
+MATCH_TTL_SECONDS = 90
+CONSTANTS_TTL_SECONDS = 24 * 60 * 60
+
+_match_cache: dict[int, tuple[float, dict]] = {}
+_constants_cache: dict[str, tuple[float, dict]] = {}
 
 _last_call_at = 0.0
 _cooldown_until = 0.0
@@ -19,13 +27,6 @@ _cooldown_until = 0.0
 
 def has_stratz_token():
     return bool(STRATZ_TOKEN)
-
-
-def _redact_stratz_token(text: object) -> str:
-    value = str(text)
-    if STRATZ_TOKEN:
-        value = value.replace(STRATZ_TOKEN, "[redacted]")
-    return value
 
 
 def _wait_for_stratz_slot() -> bool:
@@ -55,14 +56,17 @@ def stratz_graphql(query, variables=None):
             "User-Agent": "DotaWatchBot/2.1 contact:telegram:@dotawatch",
             "Accept": "application/json",
         },
-        timeout=30,
+        timeout=(3, 10),
     )
     if response is None:
         logger.warning("STRATZ request failed.")
         return None
 
     if response.status_code == 429:
-        retry_after = int(response.headers.get("retry-after") or 60)
+        try:
+            retry_after = Retry().get_retry_after(response) or 60
+        except (InvalidHeader, ValueError, OverflowError):
+            retry_after = 60
         _cooldown_until = time.monotonic() + retry_after
         logger.warning("STRATZ rate limited. Cooling down for %ss.", retry_after)
         return None
@@ -86,17 +90,17 @@ def stratz_graphql(query, variables=None):
         return None
 
     if response.status_code != 200:
-        logger.warning("STRATZ returned HTTP %s: %s", response.status_code, _redact_stratz_token(response.text[:300]))
+        logger.warning("STRATZ returned HTTP %s", response.status_code)
         return None
 
     try:
         data = response.json()
     except ValueError:
-        logger.warning("STRATZ returned non-JSON response: %s", _redact_stratz_token(response.text[:300]))
+        logger.warning("STRATZ returned non-JSON response")
         return None
 
-    if data.get("errors"):
-        logger.warning("STRATZ GraphQL errors: %s", data["errors"][:2])
+    if not isinstance(data, dict) or data.get("errors") or not isinstance(data.get("data"), dict):
+        logger.warning("STRATZ GraphQL response invalid or contains errors")
         return None
 
     return data.get("data")
@@ -104,18 +108,32 @@ def stratz_graphql(query, variables=None):
 
 def _fetch_constants_json(url: str):
     try:
-        response = shared_http.get(url, timeout=30)
+        response = shared_http.get(url, timeout=(3, 10))
         if response is None:
             return {}
         response.raise_for_status()
-        return response.json()
+        data = response.json()
+        return data if isinstance(data, dict) else {}
     except Exception as exc:
-        logger.warning("Constants fallback request failed for %s: %s", url, exc)
+        logger.warning("Constants fallback request failed (%s)", type(exc).__name__)
         return {}
 
 
-@lru_cache(maxsize=1)
+def _constants(name, loader):
+    entry = _constants_cache.get(name)
+    if entry and entry[0] > time.monotonic():
+        return entry[1]
+    data = loader()
+    if data:
+        _constants_cache[name] = (time.monotonic() + CONSTANTS_TTL_SECONDS, data)
+    return data
+
+
 def get_hero_map():
+    return _constants("heroes", _load_hero_map)
+
+
+def _load_hero_map():
     query = """
     {
       constants {
@@ -136,13 +154,15 @@ def get_hero_map():
                 "display_name": hero.get("displayName") or "",
             }
             for hero in heroes
-            if hero.get("id") is not None
+            if isinstance(hero, dict) and _stat(hero.get("id"))
         }
 
     fallback = _fetch_constants_json(DOTACONSTANTS_HEROES)
     hero_map = {}
     for key, hero in (fallback or {}).items():
-        hero_id = int(hero.get("id") or key or 0)
+        if not isinstance(hero, dict):
+            continue
+        hero_id = _stat(hero.get("id", key))
         if not hero_id:
             continue
         name = hero.get("localized_name") or hero.get("name") or ""
@@ -155,8 +175,11 @@ def get_hero_map():
     return hero_map
 
 
-@lru_cache(maxsize=1)
 def get_item_map():
+    return _constants("items", _load_item_map)
+
+
+def _load_item_map():
     query = """
     {
       constants {
@@ -178,12 +201,14 @@ def get_item_map():
                 "display_name": item.get("displayName") or "",
             }
             for item in items
-            if item.get("id") is not None
+            if isinstance(item, dict) and _stat(item.get("id"))
         })
 
     fallback = _fetch_constants_json(DOTACONSTANTS_ITEMS)
     for key, item in (fallback or {}).items():
-        item_id = int(item.get("id") or key or 0)
+        if not isinstance(item, dict):
+            continue
+        item_id = _stat(item.get("id", key))
         if not item_id:
             continue
         if item_id in item_map:
@@ -216,7 +241,7 @@ def _preferred_player_name(steam_account):
 
 
 def _item_entry(item_id, item_map):
-    item = item_map.get(int(item_id or 0))
+    item = item_map.get(_stat(item_id))
     if not item:
         return None
     return {
@@ -283,8 +308,10 @@ def get_live_matches():
                 "league_name": league.get("displayName") or league.get("name") or "Tier-1 Live",
                 "radiant_name": radiant.get("name") or radiant.get("tag") or "Radiant",
                 "dire_name": dire.get("name") or dire.get("tag") or "Dire",
-                "radiant_score": match.get("radiantScore") or 0,
-                "dire_score": match.get("direScore") or 0,
+                "radiant_team_id": radiant.get("id"),
+                "dire_team_id": dire.get("id"),
+                "radiant_score": _stat(match.get("radiantScore")),
+                "dire_score": _stat(match.get("direScore")),
                 "game_time": match.get("gameTime") or (match.get("gameMinute") or 0) * 60,
                 "game_state": match.get("gameState"),
             }
@@ -293,8 +320,23 @@ def get_live_matches():
     return normalized
 
 
+def _stat(value) -> int | None:
+    if isinstance(value, str) and value.isdecimal():
+        value = int(value)
+    return value if type(value) is int and value >= 0 else None
+
+
+def _side_kills(players: list[dict], side: bool) -> int | None:
+    if len(players) != 10 or any(p["isRadiant"] is None for p in players):
+        return None
+    kills = [p["kills"] for p in players if p["isRadiant"] is side]
+    if len(kills) != 5 or None in kills:
+        return None
+    return sum(kills)
+
+
 def normalize_match(match, league_name_override=None):
-    if not match:
+    if not isinstance(match, dict) or not match:
         return None
 
     hero_map = get_hero_map()
@@ -304,18 +346,14 @@ def normalize_match(match, league_name_override=None):
     league = match.get("league") or {}
 
     players = []
-    radiant_score = 0
-    dire_score = 0
     raw_players = match.get("players") or []
 
     for idx, player in enumerate(raw_players):
+        if not isinstance(player, dict):
+            continue
         hero = player.get("hero") or {}
         steam_account = player.get("steamAccount") or {}
-        kills = int(player.get("kills") or 0)
-        if player.get("isRadiant"):
-            radiant_score += kills
-        else:
-            dire_score += kills
+        side = player.get("isRadiant")
 
         items = []
         backpack = []
@@ -332,21 +370,21 @@ def normalize_match(match, league_name_override=None):
         players.append(
             {
                 "index": idx,
-                "isRadiant": bool(player.get("isRadiant")),
+                "isRadiant": side if isinstance(side, bool) else None,
                 "hero_id": hero.get("id"),
                 "hero_name": hero.get("displayName") or "",
                 "hero_short_name": hero.get("shortName") or "",
-                "kills": kills,
-                "deaths": int(player.get("deaths") or 0),
-                "assists": int(player.get("assists") or 0),
-                "last_hits": int(player.get("numLastHits") or 0),
-                "denies": int(player.get("numDenies") or 0),
-                "gold_per_min": int(player.get("goldPerMinute") or 0),
-                "xp_per_min": int(player.get("experiencePerMinute") or 0),
-                "net_worth": int(player.get("networth") or 0),
-                "hero_damage": int(player.get("heroDamage") or 0),
-                "hero_healing": int(player.get("heroHealing") or 0),
-                "tower_damage": int(player.get("towerDamage") or 0),
+                "kills": _stat(player.get("kills")),
+                "deaths": _stat(player.get("deaths")),
+                "assists": _stat(player.get("assists")),
+                "last_hits": _stat(player.get("numLastHits")),
+                "denies": _stat(player.get("numDenies")),
+                "gold_per_min": _stat(player.get("goldPerMinute")),
+                "xp_per_min": _stat(player.get("experiencePerMinute")),
+                "net_worth": _stat(player.get("networth")),
+                "hero_damage": _stat(player.get("heroDamage")),
+                "hero_healing": _stat(player.get("heroHealing")),
+                "tower_damage": _stat(player.get("towerDamage")),
                 "name": _preferred_player_name(steam_account),
                 "steam_name": (steam_account.get("name") or "").strip(),
                 "real_name": (steam_account.get("realName") or "").strip(),
@@ -355,26 +393,34 @@ def normalize_match(match, league_name_override=None):
                 "backpack": backpack,
                 "neutral_item": neutral,
                 "buffs": _player_buff_items(player, item_map),
+                "additional_units": deepcopy(player.get("additional_units") or []),
             }
         )
 
     picks = []
     bans = []
     player_by_index = {player["index"]: player for player in players}
-    for entry in sorted(match.get("pickBans") or [], key=lambda x: int(x.get("order") or 0)):
-        is_pick = bool(entry.get("isPick"))
-        is_radiant = bool(entry.get("isRadiant"))
-        hero_id = entry.get("heroId") or entry.get("bannedHeroId")
-        hero_meta = hero_map.get(int(hero_id or 0), {})
+    draft = [entry for entry in match.get("pickBans") or [] if isinstance(entry, dict)]
+    if all(_stat(entry.get("order")) is not None for entry in draft):
+        draft.sort(key=lambda x: int(x["order"]))
+    for position, entry in enumerate(draft):
+        is_pick = entry.get("isPick")
+        is_radiant = entry.get("isRadiant")
+        if not isinstance(is_pick, bool) or not isinstance(is_radiant, bool):
+            continue
+        hero_id = _stat(entry.get("heroId")) or _stat(entry.get("bannedHeroId"))
+        if not hero_id:
+            continue
+        hero_meta = hero_map.get(hero_id, {})
         item = {
-            "order": int(entry.get("order") or 0),
+            "order": int(entry["order"]) if _stat(entry.get("order")) is not None else position,
             "is_radiant": is_radiant,
-            "hero_id": int(hero_id or 0),
+            "hero_id": hero_id,
             "hero_name": hero_meta.get("display_name") or "",
             "hero_short_name": hero_meta.get("short_name") or "",
         }
         if is_pick:
-            player = player_by_index.get(int(entry.get("playerIndex") or -1), {})
+            player = player_by_index.get(_stat(entry.get("playerIndex")), {})
             item["player_name"] = player.get("name") or ""
             picks.append(item)
         else:
@@ -382,10 +428,10 @@ def normalize_match(match, league_name_override=None):
 
     return {
         "match_id": match.get("id"),
-        "duration": int(match.get("durationSeconds") or 0),
-        "radiant_win": bool(match.get("didRadiantWin")),
-        "radiant_score": int(radiant_score),
-        "dire_score": int(dire_score),
+        "duration": _stat(match.get("durationSeconds")),
+        "radiant_win": match.get("didRadiantWin") if isinstance(match.get("didRadiantWin"), bool) else None,
+        "radiant_score": _side_kills(players, True),
+        "dire_score": _side_kills(players, False),
         "radiant_name": radiant_team.get("name") or "Radiant",
         "dire_name": dire_team.get("name") or "Dire",
         "leagueid": match.get("leagueId"),
@@ -398,8 +444,29 @@ def normalize_match(match, league_name_override=None):
     }
 
 
-@lru_cache(maxsize=512)
-def get_match_details(match_id, league_name_override=None):
+def get_match_details(match_id, league_name_override=None, *, refresh=False):
+    """Cache independent snapshots briefly. A final read must never fall back to live data."""
+    match_id = int(match_id)
+    cached = _match_cache.get(match_id)
+    if refresh or not cached or cached[0] <= time.monotonic():
+        _match_cache.pop(match_id, None)
+        match = _fetch_match(match_id)
+        if not isinstance(match, dict) or not match or _stat(match.get("id")) != match_id:
+            return None
+        details = normalize_match(match)
+        if not details:
+            return None
+        if len(_match_cache) >= 128:
+            _match_cache.pop(next(iter(_match_cache)))
+        _match_cache[match_id] = (time.monotonic() + MATCH_TTL_SECONDS, deepcopy(details))
+    else:
+        details = deepcopy(cached[1])
+    if league_name_override:
+        details["league_name"] = league_name_override
+    return details
+
+
+def _fetch_match(match_id: int):
     query = """
     query($id: Long!) {
       match(id: $id) {
@@ -452,8 +519,7 @@ def get_match_details(match_id, league_name_override=None):
     }
     """
     data = stratz_graphql(query, {"id": int(match_id)})
-    match = (data or {}).get("match")
-    return normalize_match(match, league_name_override=league_name_override)
+    return (data or {}).get("match")
 
 
 def get_recent_tier1_leagues(take=80):
