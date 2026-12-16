@@ -26,19 +26,13 @@
 
 DotaWatch checks professional Dota 2 matches in configured tier-one tournaments, combines match and draft data from OpenDota, Steam, and STRATZ, and publishes preview and result cards to a configured Telegram channel.
 
-Both cards show [Game 1 of 1win vs Team Liquid](https://www.opendota.com/matches/9140260774) at DreamLeague Season 30 on 13 December 2026.
-
 ## Match Result
 
-1win won the opening game of the BO3 in 50:26 with 33 kills to Team Liquid's 27.
-
-![DreamLeague Season 30, Game 1 — 1win vs Team Liquid, player stats and items](docs/images/match-result.png)
+![Match Result card](docs/images/match-result.png)
 
 ## Match Preview — Picks & Bans
 
-The draft shows each player's hero and the seven bans per side, with 1win on Radiant and Team Liquid on Dire.
-
-![DreamLeague Season 30, Game 1 — picks and bans for 1win and Team Liquid](docs/images/match-preview-picks-bans.png)
+![Picks and Bans preview card](docs/images/match-preview-picks-bans.png)
 
 ## Features
 
