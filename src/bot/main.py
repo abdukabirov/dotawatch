@@ -68,18 +68,79 @@ logger = logging.getLogger(__name__)
 
 _result_attempted_at: dict[int, float] = {}
 
+
+def _coerce_int(value, default=None):
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text:
+            try:
+                return int(text)
+            except ValueError:
+                pass
+    return default
+
+
+def _first_present_int(*values, default=None):
+    for value in values:
+        resolved = _coerce_int(value)
+        if resolved is not None:
+            return resolved
+    return default
+
+
+def _first_positive_int(*values, default=0):
+    for value in values:
+        resolved = _coerce_int(value)
+        if resolved is not None and resolved > 0:
+            return resolved
+    return default
+
+
+def _dict_or_empty(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _dict_list(value) -> list[dict]:
+    return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
+
+
+def _require_match_id(match_summary: dict) -> int:
+    match_id = _coerce_int(match_summary.get("match_id"))
+    if match_id is None or match_id <= 0:
+        raise ValueError("Invalid match identifier")
+    return match_id
+
+
+def _entry_is_radiant(entry: dict) -> bool | None:
+    for key in ("isRadiant", "is_radiant"):
+        if type(entry.get(key)) is bool:
+            return entry[key]
+    team = _coerce_int(entry.get("team"))
+    if team in (0, 1):
+        return team == 0
+    return None
+
+
 def _apply_logo_fallback(details: dict, match_summary: dict | None = None) -> dict:
     match_summary = align_sides(match_summary or {}, details)
-    radiant_team = details.setdefault("radiant_team", {})
-    dire_team = details.setdefault("dire_team", {})
+    radiant_team = details.get("radiant_team")
+    if not isinstance(radiant_team, dict):
+        radiant_team = {}
+        details["radiant_team"] = radiant_team
+    dire_team = details.get("dire_team")
+    if not isinstance(dire_team, dict):
+        dire_team = {}
+        details["dire_team"] = dire_team
 
-    radiant_id = int(radiant_team.get("id") or match_summary.get("radiant_team_id") or 0)
-    dire_id = int(dire_team.get("id") or match_summary.get("dire_team_id") or 0)
+    radiant_id = _first_positive_int(radiant_team.get("id"), match_summary.get("radiant_team_id"), default=0)
+    dire_id = _first_positive_int(dire_team.get("id"), match_summary.get("dire_team_id"), default=0)
     if radiant_id in TEAM_LOGO_OVERRIDES and not radiant_team.get("logo_url"):
         radiant_team["id"] = radiant_id
         radiant_team["logo_url"] = TEAM_LOGO_OVERRIDES[radiant_id]
     if radiant_id and not radiant_team.get("logo_url"):
-        radiant_info = get_team_info(radiant_id)
+        radiant_info = _dict_or_empty(get_team_info(radiant_id))
         radiant_team["id"] = radiant_id
         radiant_team["logo_url"] = radiant_info.get("logo_url") or radiant_team.get("logo_url") or ""
     if not radiant_team.get("logo_url"):
@@ -92,7 +153,7 @@ def _apply_logo_fallback(details: dict, match_summary: dict | None = None) -> di
         dire_team["id"] = dire_id
         dire_team["logo_url"] = TEAM_LOGO_OVERRIDES[dire_id]
     if dire_id and not dire_team.get("logo_url"):
-        dire_info = get_team_info(dire_id)
+        dire_info = _dict_or_empty(get_team_info(dire_id))
         dire_team["id"] = dire_id
         dire_team["logo_url"] = dire_info.get("logo_url") or dire_team.get("logo_url") or ""
     if not dire_team.get("logo_url"):
@@ -105,8 +166,14 @@ def _apply_logo_fallback(details: dict, match_summary: dict | None = None) -> di
 
 
 def _resolved_match_league_name(match_summary: dict, snapshot: dict | None = None) -> str:
-    snapshot = snapshot or {}
-    league_id = int(match_summary.get("leagueid") or match_summary.get("league_id") or snapshot.get("leagueid") or 0)
+    match_summary = _dict_or_empty(match_summary)
+    snapshot = _dict_or_empty(snapshot)
+    league_id = _first_positive_int(
+        match_summary.get("leagueid"),
+        match_summary.get("league_id"),
+        snapshot.get("leagueid"),
+        default=0,
+    )
     league_name = (
         match_summary.get("league_name")
         or snapshot.get("league_name")
@@ -121,8 +188,9 @@ def _resolved_match_league_name(match_summary: dict, snapshot: dict | None = Non
 
 
 def _preferred_player_name(account_id: int, fallback_name: str = "Player") -> str:
-    info = get_player_info(int(account_id or 0))
-    return (info.get("name") or info.get("personaname") or fallback_name or "Player").strip()
+    info = _dict_or_empty(get_player_info(_coerce_int(account_id, 0) or 0))
+    value = info.get("name") or info.get("personaname") or fallback_name or "Player"
+    return str(value).strip() or "Player"
 
 
 def _series_type(value: object) -> int | None:
@@ -144,17 +212,32 @@ def _steam_series_best_of(series_type: int | None) -> int | None:
 
 def _supplement_series_rows(rows: list[dict], league: int, series_id: int) -> list[dict]:
     """Fill gaps by match ID. League rows always take precedence."""
-    known = {int(row.get("match_id") or 0) for row in rows}
-    saved = (
-        dict(result, match_id=int(mid))
-        for mid, posts in state.get("match_posts", {}).items()
-        if (result := posts.get("result")) and result.get("leagueid") == league
-        and result.get("series_id") == series_id and result.get("posted_at")
-    )
+    rows = [row for row in rows if isinstance(row, dict)]
+    known = {_first_positive_int(row.get("match_id"), default=0) for row in rows}
+    saved = []
+    posts_by_match = state.get("match_posts", {})
+    if isinstance(posts_by_match, dict):
+        for mid, posts in posts_by_match.items():
+            if not isinstance(posts, dict):
+                continue
+            saved_id = _first_positive_int(mid, default=0)
+            result = posts.get("result")
+            if not saved_id or not isinstance(result, dict):
+                continue
+            if (_first_positive_int(result.get("leagueid"), default=0) == league
+                    and _first_positive_int(result.get("series_id"), default=0) == series_id
+                    and result.get("posted_at")):
+                saved.append(dict(result, match_id=saved_id))
     extra = []
-    for game in (*get_cached_pro_matches(league), *saved):
-        mid = game.get("match_id")
-        if (type(mid) is int and mid > 0 and mid not in known and game.get("series_id") == series_id
+    cached_rows = get_cached_pro_matches(league)
+    if not isinstance(cached_rows, list):
+        cached_rows = []
+    for game in (*cached_rows, *saved):
+        if not isinstance(game, dict):
+            continue
+        mid = _coerce_int(game.get("match_id"))
+        if (type(mid) is int and mid > 0 and mid not in known
+                and _first_positive_int(game.get("series_id"), default=0) == series_id
                 and type(game.get("start_time")) is int and game["start_time"] > 0
                 and type(game.get("radiant_win")) is bool):
             extra.append(game)
@@ -172,20 +255,31 @@ def _build_series_context(
     *,
     refresh: bool = False,
 ) -> dict:
-    snapshot, summary = snapshot or {}, match_summary or {}
-    league = int(league_id or snapshot.get("leagueid") or summary.get("leagueid") or summary.get("league_id") or 0)
+    snapshot, summary = _dict_or_empty(snapshot), _dict_or_empty(match_summary)
+    league = _first_positive_int(
+        league_id,
+        snapshot.get("leagueid"),
+        summary.get("leagueid"),
+        summary.get("league_id"),
+        default=0,
+    )
     rows = get_league_matches(league, refresh=True) if league and refresh else get_league_matches(league) if league else []
+    rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
     series_hint = snapshot.get("series_id") or summary.get("series_id")
     if not series_hint:
-        series_hint = next((m.get("series_id") for m in rows if m.get("match_id") == match_id), None)
-    if league and series_hint:
-        rows = _supplement_series_rows(rows, league, int(series_hint))
-    current = [row for row in rows if int(row.get("match_id") or 0) == match_id]
+        for candidate in rows:
+            if _coerce_int(candidate.get("match_id")) == match_id:
+                series_hint = candidate.get("series_id")
+                break
+    series_hint_id = _first_positive_int(series_hint, default=0)
+    if league and series_hint_id:
+        rows = _supplement_series_rows(rows, league, series_hint_id)
+    current = [row for row in rows if _coerce_int(row.get("match_id"), 0) == match_id]
     if len(current) > 1:
         return {}
     row = current[0] if current else {}
     sources = (snapshot, row, summary)
-    ids = {int(m.get("series_id") or 0) for m in sources} - {0}
+    ids = {_first_positive_int(m.get("series_id"), default=0) for m in sources} - {0}
     formats = {_series_type(m["series_type"]) for m in sources if m.get("series_type") is not None}
     if len(ids) > 1 or len(formats) > 1:
         return {"series_conflict": True}
@@ -202,23 +296,26 @@ def _build_series_context(
         return context
 
     # A pair can meet again in the same tournament. Never group by team IDs.
-    maps = [m for m in rows if int(m.get("series_id") or 0) == series_id]
+    maps = [m for m in rows if _first_positive_int(m.get("series_id"), default=0) == series_id]
     if not current and not include_current_match_in_score and maps:
         # A live game may not yet appear in the league's finished matches.
         row = next((m for m in (snapshot, summary)
-                    if int(m.get("match_id") or 0) == match_id and int(m.get("series_id") or 0) == series_id
-                    and m.get("start_time") and all(_series_team_id(m, s) for s in SIDES)), {})
-        if not row or any(int(m.get("start_time") or 0) >= int(row["start_time"]) for m in maps):
+                    if _coerce_int(m.get("match_id"), 0) == match_id
+                    and _first_positive_int(m.get("series_id"), default=0) == series_id
+                    and _first_positive_int(m.get("start_time"), default=0) > 0
+                    and all(_series_team_id(m, s) for s in SIDES)), {})
+        if not row or any(_first_positive_int(m.get("start_time"), default=0)
+                          >= _first_positive_int(row.get("start_time"), default=0) for m in maps):
             return context
         maps.append(row)
-    if int(row.get("series_id") or 0) != series_id:
+    if _first_positive_int(row.get("series_id"), default=0) != series_id:
         return context
-    times = [int(m.get("start_time") or 0) for m in maps]
-    match_ids = [int(m.get("match_id") or 0) for m in maps]
+    times = [_first_positive_int(m.get("start_time"), default=0) for m in maps]
+    match_ids = [_first_positive_int(m.get("match_id"), default=0) for m in maps]
     if (not all(times) or len(set(times)) != len(times) or not all(match_ids)
             or len(set(match_ids)) != len(maps) or len(maps) > best_of):
         return context
-    maps.sort(key=lambda m: int(m["start_time"]))
+    maps.sort(key=lambda m: _first_positive_int(m.get("start_time"), default=0))
     number = maps.index(row) + 1
     reference = next((m for m in sources if all(_series_team_id(m, s) for s in SIDES)), {})
     radiant, dire = (_series_team_id(reference, side) for side in SIDES)
@@ -251,6 +348,7 @@ def _build_series_context(
 
 
 def _build_steam_series_context(steam_live: dict) -> dict:
+    steam_live = _dict_or_empty(steam_live)
     series_type = _series_type(steam_live.get("series_type"))
     best_of = _steam_series_best_of(series_type)
     if not best_of:
@@ -298,7 +396,7 @@ def _merge_series_context(target: dict, context: dict, *, include_current_map: b
 
 
 def _merge_recorded_preview_context(details: dict, match_id: int) -> dict:
-    preview = get_match_post_record(state, match_id).get("preview") or {}
+    preview = _dict_or_empty(get_match_post_record(state, match_id).get("preview"))
     if (not _series_context_is_reliable(preview) or preview.get("score_includes_current")
             or preview.get("series_reliable") is False or details.get("series_conflict")
             or type(details.get("radiant_win")) is not bool):
@@ -321,10 +419,13 @@ def _merge_recorded_preview_context(details: dict, match_id: int) -> dict:
 
 
 def _wait_for_series_result(match_id: int, details: dict) -> bool:
-    entry = state.get("tracked_live_matches", {}).get(str(match_id))
-    if not entry or details.get("series_reliable") or details.get("best_of") not in (2, 3, 5):
+    tracked = state.get("tracked_live_matches", {})
+    entry = tracked.get(str(match_id)) if isinstance(tracked, dict) else None
+    best_of = details.get("best_of")
+    if (not isinstance(entry, dict) or details.get("series_reliable")
+            or type(best_of) is not int or best_of not in (2, 3, 5)):
         return False
-    cycles = int(entry.get("series_wait_cycles", 0))
+    cycles = _coerce_int(entry.get("series_wait_cycles", 0), 0) or 0
     if cycles >= 2:
         return False
     entry["series_wait_cycles"] = cycles + 1
@@ -333,7 +434,7 @@ def _wait_for_series_result(match_id: int, details: dict) -> bool:
 
 
 def _merge_match_summary_metadata(base: dict, extra: dict | None) -> dict:
-    if not extra:
+    if not isinstance(extra, dict) or not extra:
         return base
     extra = align_sides(extra, base)
     for key in (
@@ -355,31 +456,33 @@ def _merge_match_summary_metadata(base: dict, extra: dict | None) -> dict:
 
 
 def _snapshot_item_entry(item_id: int | str | None, item_map: dict[int, dict]) -> dict | None:
-    try:
-        resolved_id = int(item_id or 0)
-    except (TypeError, ValueError):
-        resolved_id = 0
-    item = item_map.get(resolved_id)
-    if not item:
+    resolved_id = _coerce_int(item_id, 0) or 0
+    item = item_map.get(resolved_id) if isinstance(item_map, dict) else None
+    if not isinstance(item, dict):
         return None
     return {
-        "id": int(item["id"]),
-        "short_name": item.get("short_name") or "",
-        "display_name": item.get("display_name") or "",
+        "id": _coerce_int(item.get("id"), 0) or 0,
+        "short_name": str(item.get("short_name") or ""),
+        "display_name": str(item.get("display_name") or ""),
     }
 
 
 def _snapshot_neutral_item_entry(payload: dict, item_map: dict[int, dict]) -> dict | None:
+    payload = _dict_or_empty(payload)
     if isinstance(payload.get("neutral_item"), dict):
         return dict(payload["neutral_item"])
-    for entry in reversed(payload.get("neutral_item_history") or []):
-        short_name = entry.get("item_neutral")
-        if short_name:
-            return {
-                "id": 0,
-                "short_name": str(short_name),
-                "display_name": str(short_name).replace("_", " ").title(),
-            }
+    history = payload.get("neutral_item_history")
+    if isinstance(history, list):
+        for entry in reversed(history):
+            if not isinstance(entry, dict):
+                continue
+            short_name = entry.get("item_neutral")
+            if short_name:
+                return {
+                    "id": 0,
+                    "short_name": str(short_name),
+                    "display_name": str(short_name).replace("_", " ").title(),
+                }
 
     for key in ("item_neutral", "item_neutral_id", "neutral0Id", "neutral0_id", "neutral_item", "neutralItem", "item_neutral2"):
         item = _snapshot_item_entry(payload.get(key), item_map)
@@ -391,16 +494,17 @@ def _snapshot_neutral_item_entry(payload: dict, item_map: dict[int, dict]) -> di
 
 
 def _snapshot_buff_items(player: dict, item_map: dict[int, dict]) -> list[dict]:
-    buffs = [dict(item) for item in player.get("buffs") or [] if isinstance(item, dict)]
-    if int(player.get("aghanims_scepter") or 0):
+    raw_buffs = player.get("buffs")
+    buffs = [dict(item) for item in raw_buffs if isinstance(item, dict)] if isinstance(raw_buffs, list) else []
+    if (_coerce_int(player.get("aghanims_scepter"), 0) or 0) > 0:
         item = _snapshot_item_entry(108, item_map)
         if item:
             buffs.append(item)
-    if int(player.get("aghanims_shard") or 0):
+    if (_coerce_int(player.get("aghanims_shard"), 0) or 0) > 0:
         item = _snapshot_item_entry(609, item_map)
         if item:
             buffs.append(item)
-    if int(player.get("moonshard") or 0):
+    if (_coerce_int(player.get("moonshard"), 0) or 0) > 0:
         item = _snapshot_item_entry(247, item_map)
         if item:
             buffs.append(item)
@@ -409,35 +513,51 @@ def _snapshot_buff_items(player: dict, item_map: dict[int, dict]) -> list[dict]:
 
 def _unit_loadout(unit: dict, item_map: dict) -> dict:
     def slots(name: str, count: int) -> list:
-        if unit.get(name + "s") and isinstance(unit[name + "s"], list):
-            return unit[name + "s"]
-        return [_snapshot_item_entry(unit.get(f"{name}_{i}", unit.get(f"{name}{i}")), item_map)
-                for i in range(count)]
+        raw = unit.get(name + "s")
+        if raw and isinstance(raw, list):
+            return [item for item in raw if isinstance(item, dict)]
+        return [item for item in (
+            _snapshot_item_entry(unit.get(f"{name}_{i}", unit.get(f"{name}{i}")), item_map)
+            for i in range(count)
+        ) if item]
+
+    raw_backpack = unit.get("backpack")
+    if raw_backpack and isinstance(raw_backpack, list):
+        backpack = [item for item in raw_backpack if isinstance(item, dict)]
+    else:
+        backpack = slots("backpack", 3)
 
     return {
-        "unit_name": unit.get("unitname") or unit.get("unit_name") or "",
+        "unit_name": str(unit.get("unitname") or unit.get("unit_name") or ""),
         "items": slots("item", 6),
-        "backpack": unit.get("backpack") or slots("backpack", 3),
+        "backpack": backpack,
         "neutral_item": _snapshot_neutral_item_entry(unit, item_map),
         "buffs": _snapshot_buff_items(unit, item_map),
     }
 
 
 def _merge_snapshot_player_loadouts(details: dict, snapshot: dict) -> dict:
-    snapshot_players = snapshot.get("players") or []
-    detail_players = details.get("players") or []
+    if not isinstance(details, dict) or not isinstance(snapshot, dict):
+        return details
+    snapshot_players = _dict_list(snapshot.get("players"))
+    detail_players = _dict_list(details.get("players"))
     if not snapshot_players or not detail_players:
         return details
 
     item_map = get_item_map()
-    snapshot_by_hero_side = {
-        (_summary_player_is_radiant(player), int(player.get("hero_id") or 0)): player
-        for player in snapshot_players
-        if player.get("hero_id")
-    }
+    snapshot_by_hero_side = {}
+    for player in snapshot_players:
+        hero_id = _first_positive_int(player.get("hero_id"), default=0)
+        side = _summary_player_is_radiant(player)
+        if hero_id and side is not None:
+            snapshot_by_hero_side[(side, hero_id)] = player
 
     for player in detail_players:
-        source = snapshot_by_hero_side.get((bool(player.get("isRadiant")), int(player.get("hero_id") or 0)))
+        hero_id = _first_positive_int(player.get("hero_id"), default=0)
+        side = _summary_player_is_radiant(player)
+        if not hero_id or side is None:
+            continue
+        source = snapshot_by_hero_side.get((side, hero_id))
         if not source:
             continue
 
@@ -458,28 +578,35 @@ def _merge_snapshot_player_loadouts(details: dict, snapshot: dict) -> dict:
             player["buffs"] = _snapshot_buff_items(source, item_map)
 
         if not player.get("additional_units"):
-            player["additional_units"] = [_unit_loadout(u, item_map) for u in source.get("additional_units") or []]
+            player["additional_units"] = [
+                _unit_loadout(unit, item_map) for unit in _dict_list(source.get("additional_units"))
+            ]
         for stat in ("last_hits", "denies"):
             if player.get(stat) is None and source.get(stat) is not None:
-                player[stat] = int(source[stat])
+                resolved = _coerce_int(source[stat])
+                if resolved is not None:
+                    player[stat] = resolved
 
     return details
 
 
 def _summary_player_is_radiant(player: dict) -> bool | None:
-    for key in ("isRadiant", "is_radiant"):
-        if type(player.get(key)) is bool:
-            return player[key]
-    if player.get("team") in (0, 1):
-        return player["team"] == 0
-    if player.get("player_slot") is not None:
-        return int(player["player_slot"]) < 128
+    if not isinstance(player, dict):
+        return None
+    side = _entry_is_radiant(player)
+    if side is not None:
+        return side
+    slot = _coerce_int(player.get("player_slot"))
+    if slot is not None and 0 <= slot <= 255:
+        return slot < 128
     return None
 
 
 def _merge_live_neutral_items(details: dict, match_summary: dict) -> dict:
-    live_players = match_summary.get("players") or []
-    detail_players = details.get("players") or []
+    if not isinstance(details, dict) or not isinstance(match_summary, dict):
+        return details
+    live_players = _dict_list(match_summary.get("players"))
+    detail_players = _dict_list(details.get("players"))
     if not live_players or not detail_players:
         return details
 
@@ -493,12 +620,14 @@ def _merge_live_neutral_items(details: dict, match_summary: dict) -> dict:
             neutral = _snapshot_neutral_item_entry(player, item_map)
         if not neutral:
             continue
-        account_id = int(player.get("account_id") or 0)
-        hero_id = int(player.get("hero_id") or player.get("heroId") or 0)
+        account_id = _coerce_int(player.get("account_id"), 0) or 0
+        hero_id = _coerce_int(player.get("hero_id"), 0) or 0
+        if not hero_id:
+            hero_id = _coerce_int(player.get("heroId"), 0) or 0
         is_radiant = _summary_player_is_radiant(player)
         if account_id:
             live_by_account[account_id] = neutral
-        if hero_id:
+        if hero_id and is_radiant is not None:
             live_by_hero_side[(is_radiant, hero_id)] = neutral
 
     if not live_by_account and not live_by_hero_side:
@@ -507,34 +636,46 @@ def _merge_live_neutral_items(details: dict, match_summary: dict) -> dict:
     for player in detail_players:
         if player.get("neutral_item"):
             continue
-        account_id = int(player.get("account_id") or 0)
-        hero_id = int(player.get("hero_id") or 0)
-        neutral = live_by_account.get(account_id) or live_by_hero_side.get((bool(player.get("isRadiant")), hero_id))
+        account_id = _coerce_int(player.get("account_id"), 0) or 0
+        hero_id = _coerce_int(player.get("hero_id"), 0) or 0
+        side = _summary_player_is_radiant(player)
+        neutral = live_by_account.get(account_id)
+        if neutral is None and hero_id and side is not None:
+            neutral = live_by_hero_side.get((side, hero_id))
         if neutral:
             player["neutral_item"] = dict(neutral)
     return details
 
 
 def _build_preview_details(match_summary: dict, *, cache_draft: bool = True) -> dict:
-    match_id = int(match_summary["match_id"])
+    match_summary = _dict_or_empty(match_summary)
+    match_id = _require_match_id(match_summary)
     hero_map = get_hero_map()
-    snapshot = get_match_snapshot(match_id)
-    steam_live = get_live_league_game(match_id)
+    if not isinstance(hero_map, dict):
+        hero_map = {}
+    snapshot = _dict_or_empty(get_match_snapshot(match_id))
+    steam_live = _dict_or_empty(get_live_league_game(match_id))
     stratz_live = None
+
+    def hero_meta(hero_id: int) -> dict:
+        hero = hero_map.get(hero_id)
+        return hero if isinstance(hero, dict) else {}
 
     live_names = {}
     live_players = []
-    for player in match_summary.get("players") or []:
-        account_id = int(player.get("account_id") or 0)
-        hero_id = int(player.get("hero_id") or 0)
-        hero = hero_map.get(hero_id, {})
-        is_radiant = int(player.get("team") or 0) == 0
+    for player in _dict_list(match_summary.get("players")):
+        account_id = _coerce_int(player.get("account_id"), 0) or 0
+        hero_id = _coerce_int(player.get("hero_id"), 0) or 0
+        is_radiant = _summary_player_is_radiant(player)
+        if is_radiant is None:
+            continue
+        hero = hero_meta(hero_id)
         name = _preferred_player_name(account_id, player.get("name") or player.get("personaname") or "Player")
         live_names[account_id] = name
         live_players.append(
             {
                 "account_id": account_id,
-                "team_slot": int(player.get("team_slot") or 0),
+                "team_slot": _coerce_int(player.get("team_slot"), 0) or 0,
                 "isRadiant": is_radiant,
                 "hero_id": hero_id,
                 "hero_name": hero.get("display_name") or "",
@@ -543,47 +684,62 @@ def _build_preview_details(match_summary: dict, *, cache_draft: bool = True) -> 
             }
         )
 
-    snapshot_players = snapshot.get("players") or []
-    player_by_team_hero = {
-        (bool(player.get("isRadiant")), int(player.get("hero_id") or 0)): player
-        for player in snapshot_players
-        if player.get("hero_id")
-    }
+    snapshot_players = _dict_list(snapshot.get("players"))
+    player_by_team_hero = {}
+    for player in snapshot_players:
+        hero_id = _first_positive_int(player.get("hero_id"), default=0)
+        side = _summary_player_is_radiant(player)
+        if hero_id and side is not None:
+            player_by_team_hero[(side, hero_id)] = player
     for player in live_players:
         source = player_by_team_hero.get((player["isRadiant"], player["hero_id"])) or {}
         if source.get("personaname"):
-            source_account_id = int(source.get("account_id") or 0)
-            player["name"] = live_names.get(source_account_id) or _preferred_player_name(source_account_id, source.get("personaname") or player["name"])
+            source_account_id = _coerce_int(source.get("account_id"), 0) or 0
+            player["name"] = live_names.get(source_account_id) or _preferred_player_name(
+                source_account_id, source.get("personaname") or player["name"]
+            )
 
     if not live_players and snapshot_players:
         for player in snapshot_players:
-            hero_id = int(player.get("hero_id") or 0)
-            hero = hero_map.get(hero_id, {})
+            hero_id = _coerce_int(player.get("hero_id"), 0) or 0
+            side = _summary_player_is_radiant(player)
+            if side is None:
+                continue
+            hero = hero_meta(hero_id)
+            account_id = _coerce_int(player.get("account_id"), 0) or 0
             live_players.append(
                 {
-                    "account_id": int(player.get("account_id") or 0),
-                    "team_slot": int(player.get("team_slot") or 0),
-                    "isRadiant": bool(player.get("isRadiant")),
+                    "account_id": account_id,
+                    "team_slot": _coerce_int(player.get("team_slot"), 0) or 0,
+                    "isRadiant": side,
                     "hero_id": hero_id,
                     "hero_name": hero.get("display_name") or "",
                     "hero_short_name": hero.get("short_name") or "",
-                    "name": _preferred_player_name(int(player.get("account_id") or 0), player.get("personaname") or "Player"),
+                    "name": _preferred_player_name(account_id, player.get("personaname") or "Player"),
                 }
             )
 
-    if (not live_players or not snapshot.get("picks_bans")):
-        stratz_live = get_match_details(match_id, league_name_override=match_summary.get("league_name")) or {}
-        if not live_players and stratz_live.get("players"):
-            for player in stratz_live.get("players") or []:
+    if not live_players or not snapshot.get("picks_bans"):
+        stratz_live = _dict_or_empty(
+            get_match_details(match_id, league_name_override=match_summary.get("league_name"))
+        )
+        if not live_players:
+            for player in _dict_list(stratz_live.get("players")):
+                side = _summary_player_is_radiant(player)
+                if side is None:
+                    continue
+                account_id = _coerce_int(player.get("account_id"), 0) or 0
                 live_players.append(
                     {
-                        "account_id": int(player.get("account_id") or 0),
-                        "team_slot": int(player.get("team_slot") or player.get("index") or 0),
-                        "isRadiant": bool(player.get("isRadiant")),
-                        "hero_id": int(player.get("hero_id") or 0),
-                        "hero_name": player.get("hero_name") or "",
-                        "hero_short_name": player.get("hero_short_name") or "",
-                        "name": player.get("name") or "Player",
+                        "account_id": account_id,
+                        "team_slot": _first_present_int(
+                            player.get("team_slot"), player.get("index"), default=0
+                        ) or 0,
+                        "isRadiant": side,
+                        "hero_id": _coerce_int(player.get("hero_id"), 0) or 0,
+                        "hero_name": str(player.get("hero_name") or ""),
+                        "hero_short_name": str(player.get("hero_short_name") or ""),
+                        "name": str(player.get("name") or "Player"),
                     }
                 )
 
@@ -591,15 +747,22 @@ def _build_preview_details(match_summary: dict, *, cache_draft: bool = True) -> 
 
     bans = []
     bans_source = ""
-    for entry in sorted(snapshot.get("picks_bans") or [], key=lambda item: int(item.get("order") or 0)):
+    snapshot_draft = sorted(
+        _dict_list(snapshot.get("picks_bans")),
+        key=lambda item: _coerce_int(item.get("order"), 0) or 0,
+    )
+    for entry in snapshot_draft:
         if entry.get("is_pick"):
             continue
-        hero_id = int(entry.get("hero_id") or 0)
-        hero = hero_map.get(hero_id, {})
+        side = _entry_is_radiant(entry)
+        if side is None:
+            continue
+        hero_id = _coerce_int(entry.get("hero_id"), 0) or 0
+        hero = hero_meta(hero_id)
         bans.append(
             {
-                "order": int(entry.get("order") or 0),
-                "is_radiant": int(entry.get("team") or 0) == 0,
+                "order": _coerce_int(entry.get("order"), 0) or 0,
+                "is_radiant": side,
                 "hero_id": hero_id,
                 "hero_name": hero.get("display_name") or "",
                 "hero_short_name": hero.get("short_name") or "",
@@ -607,14 +770,17 @@ def _build_preview_details(match_summary: dict, *, cache_draft: bool = True) -> 
         )
     if bans:
         bans_source = "opendota_snapshot"
-    if not bans:
-        for entry in (stratz_live or {}).get("bans") or []:
-            hero_id = int(entry.get("hero_id") or 0)
-            hero = hero_map.get(hero_id, {})
+    if not bans and stratz_live:
+        for entry in _dict_list(stratz_live.get("bans")):
+            side = _entry_is_radiant(entry)
+            if side is None:
+                continue
+            hero_id = _coerce_int(entry.get("hero_id"), 0) or 0
+            hero = hero_meta(hero_id)
             bans.append(
                 {
-                    "order": int(entry.get("order") or 0),
-                    "is_radiant": bool(entry.get("is_radiant")),
+                    "order": _coerce_int(entry.get("order"), 0) or 0,
+                    "is_radiant": side,
                     "hero_id": hero_id,
                     "hero_name": hero.get("display_name") or entry.get("hero_name") or "",
                     "hero_short_name": hero.get("short_name") or entry.get("hero_short_name") or "",
@@ -623,20 +789,31 @@ def _build_preview_details(match_summary: dict, *, cache_draft: bool = True) -> 
         if bans:
             bans_source = "stratz"
     if not bans:
-        for entry in sorted(steam_live.get("picks_bans") or [], key=lambda item: int(item.get("order") or 0)):
+        steam_draft = sorted(
+            _dict_list(steam_live.get("picks_bans")),
+            key=lambda item: _coerce_int(item.get("order"), 0) or 0,
+        )
+        for entry in steam_draft:
             is_pick = bool(entry.get("is_pick") if "is_pick" in entry else entry.get("isPick"))
             if is_pick:
                 continue
-            hero_id = int(entry.get("hero_id") or entry.get("heroId") or entry.get("bannedHeroId") or 0)
-            hero = hero_map.get(hero_id, {})
+            hero_id = _first_positive_int(
+                entry.get("hero_id"), entry.get("heroId"), entry.get("bannedHeroId"), default=0
+            )
             if entry.get("team") is not None:
-                is_radiant = int(entry.get("team") or 0) == 0
+                team = _coerce_int(entry.get("team"))
+                if team not in (0, 1):
+                    continue
+                side = team == 0
             else:
-                is_radiant = bool(entry.get("isRadiant"))
+                side = entry.get("isRadiant") if type(entry.get("isRadiant")) is bool else None
+                if side is None:
+                    continue
+            hero = hero_meta(hero_id)
             bans.append(
                 {
-                    "order": int(entry.get("order") or 0),
-                    "is_radiant": is_radiant,
+                    "order": _coerce_int(entry.get("order"), 0) or 0,
+                    "is_radiant": side,
                     "hero_id": hero_id,
                     "hero_name": hero.get("display_name") or "",
                     "hero_short_name": hero.get("short_name") or "",
@@ -645,14 +822,15 @@ def _build_preview_details(match_summary: dict, *, cache_draft: bool = True) -> 
         if bans:
             bans_source = "steam_picks_bans"
     if not bans:
-        scoreboard = steam_live.get("scoreboard") or {}
+        scoreboard = _dict_or_empty(steam_live.get("scoreboard"))
         order = 0
         for side_key, is_radiant in (("radiant", True), ("dire", False)):
-            for entry in ((scoreboard.get(side_key) or {}).get("bans") or []):
-                hero_id = int(entry.get("hero_id") or entry.get("heroId") or 0)
+            side_scoreboard = _dict_or_empty(scoreboard.get(side_key))
+            for entry in _dict_list(side_scoreboard.get("bans")):
+                hero_id = _first_positive_int(entry.get("hero_id"), entry.get("heroId"), default=0)
                 if not hero_id:
                     continue
-                hero = hero_map.get(hero_id, {})
+                hero = hero_meta(hero_id)
                 bans.append(
                     {
                         "order": order,
@@ -666,9 +844,9 @@ def _build_preview_details(match_summary: dict, *, cache_draft: bool = True) -> 
         if bans:
             bans_source = "steam_scoreboard"
 
-    cached_draft = get_cached_draft(state, match_id)
-    cached_players = cached_draft.get("players") if isinstance(cached_draft.get("players"), list) else []
-    cached_bans = cached_draft.get("bans") if isinstance(cached_draft.get("bans"), list) else []
+    cached_draft = _dict_or_empty(get_cached_draft(state, match_id))
+    cached_players = _dict_list(cached_draft.get("players"))
+    cached_bans = _dict_list(cached_draft.get("bans"))
     if len(cached_players) > len(live_players):
         live_players = cached_players
     if len(cached_bans) > len(bans):
@@ -680,22 +858,57 @@ def _build_preview_details(match_summary: dict, *, cache_draft: bool = True) -> 
         save_state(state)
 
     league_name = _resolved_match_league_name(match_summary, snapshot)
+    snapshot_radiant_team = _dict_or_empty(snapshot.get("radiant_team"))
+    snapshot_dire_team = _dict_or_empty(snapshot.get("dire_team"))
 
     details = {
         "match_id": match_id,
         "league_name": league_name,
-        "leagueid": match_summary.get("leagueid") or match_summary.get("league_id") or snapshot.get("leagueid"),
-        "radiant_name": snapshot.get("radiant_name") or match_summary.get("radiant_name") or (snapshot.get("radiant_team") or {}).get("name") or "Radiant",
-        "dire_name": snapshot.get("dire_name") or match_summary.get("dire_name") or (snapshot.get("dire_team") or {}).get("name") or "Dire",
-        "radiant_score": int(match_summary.get("radiant_score") or snapshot.get("radiant_score") or 0),
-        "dire_score": int(match_summary.get("dire_score") or snapshot.get("dire_score") or 0),
-        "duration": int(match_summary.get("game_time") or snapshot.get("duration") or 0),
-        "game_time": int(match_summary.get("game_time") or snapshot.get("duration") or 0),
+        "leagueid": _first_positive_int(
+            match_summary.get("leagueid"),
+            match_summary.get("league_id"),
+            snapshot.get("leagueid"),
+            default=0,
+        ),
+        "radiant_name": (
+            snapshot.get("radiant_name")
+            or match_summary.get("radiant_name")
+            or snapshot_radiant_team.get("name")
+            or "Radiant"
+        ),
+        "dire_name": (
+            snapshot.get("dire_name")
+            or match_summary.get("dire_name")
+            or snapshot_dire_team.get("name")
+            or "Dire"
+        ),
+        "radiant_score": _first_present_int(
+            match_summary.get("radiant_score"), snapshot.get("radiant_score"), default=0
+        ),
+        "dire_score": _first_present_int(
+            match_summary.get("dire_score"), snapshot.get("dire_score"), default=0
+        ),
+        "duration": _first_present_int(
+            match_summary.get("game_time"), snapshot.get("duration"), default=0
+        ),
+        "game_time": _first_present_int(
+            match_summary.get("game_time"), snapshot.get("duration"), default=0
+        ),
         "players": live_players,
         "bans": bans,
         "bans_source": bans_source,
-        "radiant_team": {"id": int(snapshot.get("radiant_team_id") or match_summary.get("radiant_team_id") or 0), "logo_url": ""},
-        "dire_team": {"id": int(snapshot.get("dire_team_id") or match_summary.get("dire_team_id") or 0), "logo_url": ""},
+        "radiant_team": {
+            "id": _first_positive_int(
+                snapshot.get("radiant_team_id"), match_summary.get("radiant_team_id"), default=0
+            ),
+            "logo_url": "",
+        },
+        "dire_team": {
+            "id": _first_positive_int(
+                snapshot.get("dire_team_id"), match_summary.get("dire_team_id"), default=0
+            ),
+            "logo_url": "",
+        },
     }
     series_context = _build_series_context(
         match_id,
@@ -718,52 +931,63 @@ def _build_preview_details(match_summary: dict, *, cache_draft: bool = True) -> 
 
 
 def _build_result_details_from_snapshot(match_summary: dict, snapshot: dict | None = None) -> dict | None:
-    match_id = int(match_summary["match_id"])
+    match_summary = _dict_or_empty(match_summary)
+    match_id = _require_match_id(match_summary)
     if snapshot is None:
         snapshot = get_match_snapshot(match_id)
-    if not snapshot or not (snapshot.get("players") or []):
+    snapshot = _dict_or_empty(snapshot)
+    snapshot_players = _dict_list(snapshot.get("players"))
+    if not snapshot_players:
         return None
 
     hero_map = get_hero_map()
+    if not isinstance(hero_map, dict):
+        hero_map = {}
     item_map = get_item_map()
+    if not isinstance(item_map, dict):
+        item_map = {}
 
     def item_entry(item_id: int | None):
-        item = item_map.get(int(item_id or 0))
-        if not item:
-            return None
-        return {
-            "id": int(item["id"]),
-            "short_name": item.get("short_name") or "",
-            "display_name": item.get("display_name") or "",
-        }
+        item = _snapshot_item_entry(item_id, item_map)
+        return item
 
     players = []
-    for player in snapshot.get("players") or []:
-        hero_id = int(player.get("hero_id") or 0)
-        hero = hero_map.get(hero_id, {})
+    for player in snapshot_players:
+        hero_id = _coerce_int(player.get("hero_id"), 0) or 0
+        hero = hero_map.get(hero_id)
+        if not isinstance(hero, dict):
+            hero = {}
         items = [item_entry(player.get(f"item_{slot}")) for slot in range(6)]
         backpack = [item_entry(player.get(f"backpack_{slot}")) for slot in range(3)]
+        account_id = _coerce_int(player.get("account_id"), 0) or 0
         players.append(
             {
                 "isRadiant": _summary_player_is_radiant(player),
-                "account_id": int(player.get("account_id") or 0),
+                "account_id": account_id,
                 "hero_id": hero_id,
                 "hero_name": hero.get("display_name") or "",
                 "hero_short_name": hero.get("short_name") or "",
-                **{key: int(player[key]) if player.get(key) is not None else None for key in (
+                **{key: _coerce_int(player.get(key)) for key in (
                     "kills", "deaths", "assists", "last_hits", "denies", "gold_per_min", "xp_per_min",
                     "net_worth", "hero_damage", "hero_healing", "tower_damage",
                 )},
-                "name": _preferred_player_name(int(player.get("account_id") or 0), player.get("personaname") or "Player"),
+                "name": _preferred_player_name(account_id, player.get("personaname") or "Player"),
                 "items": [item for item in items if item],
                 "backpack": [item for item in backpack if item],
                 "neutral_item": _snapshot_neutral_item_entry(player, item_map),
                 "buffs": _snapshot_buff_items(player, item_map),
-                "additional_units": [_unit_loadout(unit, item_map) for unit in player.get("additional_units") or []],
+                "additional_units": [
+                    _unit_loadout(unit, item_map) for unit in _dict_list(player.get("additional_units"))
+                ],
             }
         )
 
-    league_id = int(match_summary.get("leagueid") or match_summary.get("league_id") or snapshot.get("leagueid") or 0)
+    league_id = _first_positive_int(
+        match_summary.get("leagueid"),
+        match_summary.get("league_id"),
+        snapshot.get("leagueid"),
+        default=0,
+    )
     details = {
         "match_id": match_id,
         "leagueid": league_id,
@@ -774,47 +998,72 @@ def _build_result_details_from_snapshot(match_summary: dict, snapshot: dict | No
 
 
 def _build_historical_preview_details(match_summary: dict, snapshot: dict | None = None) -> dict | None:
-    match_id = int(match_summary["match_id"])
+    match_summary = _dict_or_empty(match_summary)
+    match_id = _require_match_id(match_summary)
     if snapshot is None:
         snapshot = get_match_snapshot(match_id)
-    if not snapshot or not (snapshot.get("players") or []):
+    snapshot = _dict_or_empty(snapshot)
+    snapshot_players = _dict_list(snapshot.get("players"))
+    if not snapshot_players:
         return None
 
     hero_map = get_hero_map()
+    if not isinstance(hero_map, dict):
+        hero_map = {}
     players = []
-    for player in snapshot.get("players") or []:
-        hero_id = int(player.get("hero_id") or 0)
-        hero = hero_map.get(hero_id, {})
+    for player in snapshot_players:
+        side = _summary_player_is_radiant(player)
+        if side is None:
+            continue
+        hero_id = _coerce_int(player.get("hero_id"), 0) or 0
+        hero = hero_map.get(hero_id)
+        if not isinstance(hero, dict):
+            hero = {}
+        account_id = _coerce_int(player.get("account_id"), 0) or 0
         players.append(
             {
-                "account_id": int(player.get("account_id") or 0),
-                "team_slot": int(player.get("team_slot") or 0),
-                "isRadiant": bool(player.get("isRadiant")),
+                "account_id": account_id,
+                "team_slot": _coerce_int(player.get("team_slot"), 0) or 0,
+                "isRadiant": side,
                 "hero_id": hero_id,
                 "hero_name": hero.get("display_name") or "",
                 "hero_short_name": hero.get("short_name") or "",
-                "name": _preferred_player_name(int(player.get("account_id") or 0), player.get("personaname") or "Player"),
+                "name": _preferred_player_name(account_id, player.get("personaname") or "Player"),
             }
         )
-    players.sort(key=lambda item: (0 if item.get("isRadiant") else 1, int(item.get("team_slot") or 0)))
+    players.sort(key=lambda item: (0 if item.get("isRadiant") else 1, item.get("team_slot") or 0))
 
     bans = []
-    for entry in sorted(snapshot.get("picks_bans") or [], key=lambda item: int(item.get("order") or 0)):
+    snapshot_draft = sorted(
+        _dict_list(snapshot.get("picks_bans")),
+        key=lambda item: _coerce_int(item.get("order"), 0) or 0,
+    )
+    for entry in snapshot_draft:
         if entry.get("is_pick"):
             continue
-        hero_id = int(entry.get("hero_id") or 0)
-        hero = hero_map.get(hero_id, {})
+        side = _entry_is_radiant(entry)
+        if side is None:
+            continue
+        hero_id = _coerce_int(entry.get("hero_id"), 0) or 0
+        hero = hero_map.get(hero_id)
+        if not isinstance(hero, dict):
+            hero = {}
         bans.append(
             {
-                "order": int(entry.get("order") or 0),
-                "is_radiant": int(entry.get("team") or 0) == 0,
+                "order": _coerce_int(entry.get("order"), 0) or 0,
+                "is_radiant": side,
                 "hero_id": hero_id,
                 "hero_name": hero.get("display_name") or "",
                 "hero_short_name": hero.get("short_name") or "",
             }
         )
 
-    league_id = int(match_summary.get("leagueid") or match_summary.get("league_id") or snapshot.get("leagueid") or 0)
+    league_id = _first_positive_int(
+        match_summary.get("leagueid"),
+        match_summary.get("league_id"),
+        snapshot.get("leagueid"),
+        default=0,
+    )
     details = {
         "match_id": match_id,
         "leagueid": league_id,
@@ -828,8 +1077,18 @@ def _build_historical_preview_details(match_summary: dict, snapshot: dict | None
         "players": players,
         "bans": bans,
         "bans_source": "opendota_snapshot",
-        "radiant_team": {"id": int(snapshot.get("radiant_team_id") or match_summary.get("radiant_team_id") or 0), "logo_url": ""},
-        "dire_team": {"id": int(snapshot.get("dire_team_id") or match_summary.get("dire_team_id") or 0), "logo_url": ""},
+        "radiant_team": {
+            "id": _first_positive_int(
+                snapshot.get("radiant_team_id"), match_summary.get("radiant_team_id"), default=0
+            ),
+            "logo_url": "",
+        },
+        "dire_team": {
+            "id": _first_positive_int(
+                snapshot.get("dire_team_id"), match_summary.get("dire_team_id"), default=0
+            ),
+            "logo_url": "",
+        },
     }
     _merge_series_context(
         details,
@@ -847,17 +1106,23 @@ def _build_historical_preview_details(match_summary: dict, snapshot: dict | None
 
 
 def _prepare_result(match_summary: dict, snapshot: dict, *, scheduled: bool) -> dict | None:
-    match_id = int(match_summary["match_id"])
-    if snapshot.get("match_id") and int(snapshot["match_id"]) != match_id:
+    match_summary = _dict_or_empty(match_summary)
+    snapshot = _dict_or_empty(snapshot)
+    match_id = _require_match_id(match_summary)
+    snapshot_match_id = snapshot.get("match_id")
+    if snapshot_match_id and _coerce_int(snapshot_match_id) != match_id:
         raise ValueError("Unexpected match snapshot")
     details = None
     if snapshot_has_final_result(snapshot):
         details = _build_result_details_from_snapshot(match_summary, snapshot)
     if not details or not result_ready(details):
         # A live response in the preview cache is never proof of a final result.
-        details = get_match_details(match_id, league_name_override=_resolved_match_league_name(match_summary, snapshot),
-                                    refresh=True)
-        if not details:
+        details = get_match_details(
+            match_id,
+            league_name_override=_resolved_match_league_name(match_summary, snapshot),
+            refresh=True,
+        )
+        if not isinstance(details, dict) or not details:
             return None
         # An unfinished snapshot can identify the teams, but its counters are live.
         official = snapshot
@@ -870,11 +1135,19 @@ def _prepare_result(match_summary: dict, snapshot: dict, *, scheduled: bool) -> 
 
     summary = align_sides(match_summary, details)
     details["match_id"] = match_id
-    details["start_time"] = snapshot.get("start_time") or summary.get("start_time")
+    details["start_time"] = _first_present_int(snapshot.get("start_time"), summary.get("start_time"))
     details["league_name"] = _resolved_match_league_name(summary, snapshot)
-    league_id = details.get("leagueid") or summary.get("leagueid") or summary.get("league_id")
+    league_id = _first_positive_int(
+        details.get("leagueid"),
+        summary.get("leagueid"),
+        summary.get("league_id"),
+        default=0,
+    ) or None
     details["leagueid"] = league_id
-    tracked = state.get("tracked_live_matches", {}).get(str(match_id), {})
+    tracked_map = state.get("tracked_live_matches", {})
+    tracked = tracked_map.get(str(match_id), {}) if isinstance(tracked_map, dict) else {}
+    if not isinstance(tracked, dict):
+        tracked = {}
     refresh = not scheduled or bool(tracked.get("series_wait_cycles"))
     context = _build_series_context(match_id, league_id, {**snapshot, **details}, summary,
                                     include_series_score=True, refresh=refresh)
@@ -904,7 +1177,7 @@ def _wait_for_optional_assets(entry: dict, assets_complete: bool) -> bool:
     if assets_complete:
         entry.pop("asset_wait_cycles", None)
         return False
-    cycles = int(entry.get("asset_wait_cycles") or 0)
+    cycles = _coerce_int(entry.get("asset_wait_cycles"), 0) or 0
     if cycles >= 2:
         entry.pop("asset_wait_cycles", None)
         return False
@@ -914,22 +1187,24 @@ def _wait_for_optional_assets(entry: dict, assets_complete: bool) -> bool:
 
 async def post_match(match_summary: dict, snapshot: dict | None = None, *,
                      scheduled: bool = False, force: bool = False, recovery: bool = False) -> bool:
-    match_id = int(match_summary["match_id"])
+    match_id = _require_match_id(_dict_or_empty(match_summary))
     status = delivery_status(state, match_id, "result")
     if status != "pending" and not (force and status == "sent"):
         return False
     if snapshot is None:
         snapshot = await asyncio.to_thread(get_match_snapshot, match_id)
-    details = await asyncio.to_thread(_prepare_result, match_summary, snapshot or {}, scheduled=scheduled)
+    snapshot_payload = _dict_or_empty(snapshot)
+    details = await asyncio.to_thread(_prepare_result, match_summary, snapshot_payload, scheduled=scheduled)
     if not details:
         return False
     if recovery:
-        await maybe_post_recovery_preview(match_summary, snapshot or {})
+        await maybe_post_recovery_preview(match_summary, snapshot_payload)
     return await send_result_post(details, state, match_id=match_id, post_delay_seconds=POST_DELAY_SECONDS, force=force)
 
 
 async def post_live_preview(match_summary: dict) -> None:
-    match_id = int(match_summary["match_id"])
+    match_summary = _dict_or_empty(match_summary)
+    match_id = _require_match_id(match_summary)
     details = await asyncio.to_thread(_build_preview_details, match_summary)
     if not has_complete_draft(details):
         logger.info("Skipping live preview for %s until all 10 picked heroes are available.", match_id)
@@ -945,7 +1220,9 @@ async def post_live_preview(match_summary: dict) -> None:
         return
 
     details["league_name"] = _resolved_match_league_name(match_summary)
-    details.setdefault("leagueid", match_summary.get("leagueid") or match_summary.get("league_id"))
+    details.setdefault("leagueid", _first_positive_int(
+        match_summary.get("leagueid"), match_summary.get("league_id"), default=0
+    ))
     await send_live_preview_post(details, state, match_id=match_id)
 
 
@@ -955,22 +1232,29 @@ async def check_live_matches(live_matches: list[dict] | None = None) -> None:
     announced = get_announced_live_set(state)
     sent = get_sent_set(state)
 
-    for match in live_matches:
-        match_id = int(match["match_id"])
+    for match in live_matches if isinstance(live_matches, list) else []:
+        if not isinstance(match, dict):
+            continue
+        match_id = _coerce_int(match.get("match_id"))
+        if match_id is None or match_id <= 0:
+            continue
         upsert_tracked_live_match(state, match)
         if match_id in announced or match_id in sent:
             continue
 
-        await post_live_preview(match)
+        try:
+            await post_live_preview(match)
+        except Exception as exc:
+            logger.error("Failed to process live match %s (%s).", match_id, type(exc).__name__)
     await asyncio.to_thread(save_state, state)
 
 
 def _format_opendota_block() -> str:
-    health = get_opendota_health()
+    health = _dict_or_empty(get_opendota_health())
     if not health.get("blocked"):
         return "none"
-    blocked_until = int(health.get("blocked_until") or 0)
-    remaining = int(health.get("blocked_remaining_seconds") or 0)
+    blocked_until = _coerce_int(health.get("blocked_until"), 0) or 0
+    remaining = _coerce_int(health.get("blocked_remaining_seconds"), 0) or 0
     return f"{blocked_until} ({remaining}s left)"
 
 
@@ -978,11 +1262,18 @@ def _log_queue_summary(live_matches: list[dict] | None, candidates: list[dict] |
     sent = get_sent_set(state)
     announced = get_announced_live_set(state)
     tracked = get_tracked_live_matches(state)
-    live_ids = {int(match["match_id"]) for match in live_matches or []}
+    live_ids = {
+        match_id
+        for match in (live_matches if isinstance(live_matches, list) else [])
+        if isinstance(match, dict)
+        for match_id in (_coerce_int(match.get("match_id")),)
+        if match_id is not None and match_id > 0
+    }
     preview_waiting = sum(
         1
         for match_id in live_ids
-        if match_id not in sent and match_id not in announced and not bool((tracked.get(match_id) or {}).get("preview_posted"))
+        if match_id not in sent and match_id not in announced
+        and not bool(_dict_or_empty(tracked.get(match_id)).get("preview_posted"))
     )
     result_waiting = sum(1 for match_id in tracked if match_id not in sent and match_id not in live_ids)
     logger.info(
@@ -991,18 +1282,19 @@ def _log_queue_summary(live_matches: list[dict] | None, candidates: list[dict] |
         len(tracked),
         preview_waiting,
         result_waiting,
-        len(candidates or []),
+        len(candidates if isinstance(candidates, list) else []),
         _format_opendota_block(),
     )
 
 
 def _preview_status_line(match_summary: dict) -> str:
-    match_id = int(match_summary["match_id"])
-    if match_id in get_announced_live_set(state) or bool((get_tracked_live_matches(state).get(match_id) or {}).get("preview_posted")):
+    match_id = _require_match_id(_dict_or_empty(match_summary))
+    if match_id in get_announced_live_set(state) or bool(
+            _dict_or_empty(get_tracked_live_matches(state).get(match_id)).get("preview_posted")):
         return "posted"
     details = _build_preview_details(match_summary, cache_draft=False)
-    players = details.get("players") or []
-    bans = details.get("bans") or []
+    players = _dict_list(details.get("players"))
+    bans = _dict_list(details.get("bans"))
     radiant_picks = sum(1 for player in players if player.get("isRadiant") and player.get("hero_id"))
     dire_picks = sum(1 for player in players if not player.get("isRadiant") and player.get("hero_id"))
     if has_complete_draft(details) and has_enough_bans(details):
@@ -1017,18 +1309,18 @@ def _preview_status_line(match_summary: dict) -> str:
 
 
 def _result_status_line(match_id: int) -> str:
-    health = get_opendota_health()
+    health = _dict_or_empty(get_opendota_health())
     if health.get("blocked"):
         return f"not ready, OpenDota cooldown {health.get('blocked_remaining_seconds')}s"
     snapshot = get_match_snapshot(match_id)
-    if not snapshot:
-        last_status = (health.get("last_status") or {}).get("matches") or {}
+    if not snapshot or not isinstance(snapshot, dict):
+        last_status = _dict_or_empty(_dict_or_empty(health.get("last_status")).get("matches"))
         status = last_status.get("status") or "empty"
         return f"not ready, OpenDota {status}"
     if not snapshot_has_final_result(snapshot):
         return "not ready, match not final"
     details = _build_result_details_from_snapshot(
-        {"match_id": match_id, "leagueid": snapshot.get("leagueid") or 0},
+        {"match_id": match_id, "leagueid": _coerce_int(snapshot.get("leagueid"), 0) or 0},
         snapshot,
     )
     if details:
@@ -1043,67 +1335,86 @@ def _result_status_line(match_id: int) -> str:
 
 
 def _find_exact_match_summary(match_id: int) -> dict:
-    match_id = int(match_id)
-    for match in filter_current_live_matches(get_raw_configured_live_rows() or []):
-        if int(match.get("match_id") or 0) == match_id:
+    match_id = _coerce_int(match_id)
+    if match_id is None or match_id <= 0:
+        return {}
+    raw_rows = get_raw_configured_live_rows() or []
+    for match in filter_current_live_matches(raw_rows):
+        if _coerce_int(match.get("match_id"), 0) == match_id:
             return match
 
-    for match in get_recent_configured_matches():
-        if int(match.get("match_id") or 0) == match_id:
+    for match in _dict_list(get_recent_configured_matches()):
+        if _coerce_int(match.get("match_id"), 0) == match_id:
             return match
 
-    snapshot = get_match_snapshot(match_id)
+    snapshot = _dict_or_empty(get_match_snapshot(match_id))
     if not snapshot:
         return {}
 
-    league_id = int(snapshot.get("leagueid") or 0)
+    league_id = _first_positive_int(snapshot.get("leagueid"), default=0)
     summary = {
         "match_id": match_id,
         "leagueid": league_id,
         "league_name": _resolved_match_league_name(snapshot, snapshot),
-        "start_time": int(snapshot.get("start_time") or 0),
+        "start_time": _coerce_int(snapshot.get("start_time"), 0) or 0,
         "radiant_name": snapshot.get("radiant_name") or "Radiant",
         "dire_name": snapshot.get("dire_name") or "Dire",
-        "radiant_team_id": int(snapshot.get("radiant_team_id") or 0),
-        "dire_team_id": int(snapshot.get("dire_team_id") or 0),
-        "radiant_score": int(snapshot.get("radiant_score") or 0),
-        "dire_score": int(snapshot.get("dire_score") or 0),
-        "series_id": int(snapshot.get("series_id") or 0),
+        "radiant_team_id": _first_positive_int(snapshot.get("radiant_team_id"), default=0),
+        "dire_team_id": _first_positive_int(snapshot.get("dire_team_id"), default=0),
+        "radiant_score": _coerce_int(snapshot.get("radiant_score"), 0) or 0,
+        "dire_score": _coerce_int(snapshot.get("dire_score"), 0) or 0,
+        "series_id": _first_positive_int(snapshot.get("series_id"), default=0),
         "series_type": snapshot.get("series_type"),
     }
     if league_id:
-        for row in get_league_matches(league_id):
-            if int(row.get("match_id") or 0) == match_id:
+        for row in get_league_matches(league_id) or []:
+            if not isinstance(row, dict):
+                continue
+            if _coerce_int(row.get("match_id"), 0) == match_id:
                 _merge_match_summary_metadata(summary, row)
-                summary["series_id"] = int(row.get("series_id") or summary.get("series_id") or 0)
-                summary["series_type"] = row.get("series_type") if row.get("series_type") is not None else summary.get("series_type")
+                summary["series_id"] = _first_positive_int(
+                    row.get("series_id"), summary.get("series_id"), default=0
+                )
+                summary["series_type"] = (
+                    row.get("series_type") if row.get("series_type") is not None else summary.get("series_type")
+                )
                 break
     return summary
 
 
 async def post_exact_preview(match_id: int) -> None:
-    summary = await asyncio.to_thread(_find_exact_match_summary, match_id)
+    resolved_id = _coerce_int(match_id)
+    if resolved_id is None or resolved_id <= 0:
+        logger.error("Could not post preview for exact match_id=%s: invalid match id.", match_id)
+        return
+    summary = await asyncio.to_thread(_find_exact_match_summary, resolved_id)
     if not summary:
-        logger.error("Could not post preview for exact match_id=%s: match not found.", match_id)
+        logger.error("Could not post preview for exact match_id=%s: match not found.", resolved_id)
         return
     details = await asyncio.to_thread(_build_preview_details, summary)
-    if not has_complete_draft(details) or not has_enough_bans(details):
+    if not isinstance(details, dict) or not has_complete_draft(details) or not has_enough_bans(details):
+        players = _dict_list(details.get("players")) if isinstance(details, dict) else []
+        bans = _dict_list(details.get("bans")) if isinstance(details, dict) else []
         logger.error(
             "Could not post preview for exact match_id=%s: draft incomplete players=%s bans=%s/%s source=%s.",
-            match_id,
-            len(details.get("players") or []),
-            len(details.get("bans") or []),
+            resolved_id,
+            len(players),
+            len(bans),
             MIN_PREVIEW_BANS,
-            details.get("bans_source") or "none",
+            (details.get("bans_source") if isinstance(details, dict) else "") or "none",
         )
         return
-    await send_historical_preview_post(details, state, match_id=int(match_id), post_delay_seconds=POST_DELAY_SECONDS)
+    await send_historical_preview_post(details, state, match_id=resolved_id, post_delay_seconds=POST_DELAY_SECONDS)
 
 
 async def post_exact_result(match_id: int) -> None:
-    summary = await asyncio.to_thread(_find_exact_match_summary, match_id)
+    resolved_id = _coerce_int(match_id)
+    if resolved_id is None or resolved_id <= 0:
+        logger.error("Could not post result for exact match_id=%s: invalid match id.", match_id)
+        return
+    summary = await asyncio.to_thread(_find_exact_match_summary, resolved_id)
     if not summary:
-        logger.error("Could not post result for exact match_id=%s: match not found.", match_id)
+        logger.error("Could not post result for exact match_id=%s: match not found.", resolved_id)
         return
     await post_match(summary)
 
@@ -1114,11 +1425,18 @@ def print_queue_status() -> None:
     tracked = get_tracked_live_matches(state)
     by_id: dict[int, dict] = {}
     for match in live_matches:
-        by_id[int(match["match_id"])] = match
+        match_id = _coerce_int(match.get("match_id"))
+        if match_id is None or match_id <= 0:
+            continue
+        by_id[match_id] = match
     for match_id, match in tracked.items():
+        tracked_id = _coerce_int(match_id)
+        if tracked_id is None or tracked_id <= 0 or not isinstance(match, dict):
+            continue
         payload = dict(match)
-        payload["match_id"] = int(payload.get("match_id") or match_id)
-        by_id.setdefault(int(match_id), payload)
+        payload_id = _coerce_int(payload.get("match_id"))
+        payload["match_id"] = payload_id if payload_id and payload_id > 0 else tracked_id
+        by_id.setdefault(tracked_id, payload)
 
     _log_queue_summary(live_matches, [])
     if not by_id:
@@ -1126,11 +1444,14 @@ def print_queue_status() -> None:
         print(f"OpenDota cooldown: {_format_opendota_block()}")
         return
 
-    for match in sorted(by_id.values(), key=lambda item: int(item.get("start_time") or 0)):
-        match_id = int(match["match_id"])
+    for match in sorted(by_id.values(), key=lambda item: _coerce_int(item.get("start_time"), 0) or 0):
+        match_id = _coerce_int(match.get("match_id"))
+        if match_id is None or match_id <= 0:
+            continue
         radiant = match.get("radiant_name") or "Radiant"
         dire = match.get("dire_name") or "Dire"
-        league = match.get("league_name") or TIER1_LEAGUES.get(int(match.get("leagueid") or 0), "")
+        league_id = _coerce_int(match.get("leagueid"), 0) or 0
+        league = match.get("league_name") or TIER1_LEAGUES.get(league_id, "")
         print(f"{match_id} {radiant} vs {dire}")
         if league:
             print(f"  league: {league}")
@@ -1148,17 +1469,26 @@ async def check_and_post() -> None:
 
     logger.info("Checking finished tracked matches...")
     sent = get_sent_set(state)
-    current_live_ids = {int(match["match_id"]) for match in live_matches or []}
+    current_live_ids = set()
+    for match in live_matches or []:
+        match_id = _coerce_int(match.get("match_id"))
+        if match_id is not None and match_id > 0:
+            current_live_ids.add(match_id)
     by_id: dict[int, dict] = {}
     for matches in (
         await asyncio.to_thread(get_finished_tracked_matches, current_live_ids),
         await asyncio.to_thread(get_recently_deactivated_matches, raw_live_rows),
         await asyncio.to_thread(get_recent_finished_safety_matches, current_live_ids),
     ):
-        for match in matches:
-            match_id = int(match["match_id"])
-            if match_id not in sent:
-                by_id.setdefault(match_id, match)
+        for match in matches if isinstance(matches, list) else []:
+            if not isinstance(match, dict):
+                continue
+            match_id = _coerce_int(match.get("match_id"))
+            if match_id is None or match_id <= 0 or match_id in sent:
+                continue
+            if match.get("match_id") != match_id:
+                match = dict(match, match_id=match_id)
+            by_id.setdefault(match_id, match)
 
     for match_id in _result_attempted_at.keys() - by_id.keys():
         del _result_attempted_at[match_id]
@@ -1166,15 +1496,16 @@ async def check_and_post() -> None:
     await asyncio.to_thread(save_state, state)
     _log_queue_summary(live_matches, candidates)
     if not candidates:
-        if get_opendota_health()["blocked"]:
+        health = _dict_or_empty(get_opendota_health())
+        if health.get("blocked"):
             logger.warning("No finished match candidates while OpenDota is unavailable.")
         else:
             logger.info("No finished tracked matches found.")
         return
 
     candidates.sort(key=lambda match: (
-        _result_attempted_at.get(int(match["match_id"]), float("-inf")),
-        int(match.get("start_time") or 0),
+        _result_attempted_at.get(_coerce_int(match.get("match_id"), 0) or 0, float("-inf")),
+        _coerce_int(match.get("start_time"), 0) or 0,
     ))
     new_matches = candidates[:MAX_MATCHES_PER_CHECK]
 
@@ -1184,7 +1515,10 @@ async def check_and_post() -> None:
 
     logger.info("Found %s finished tracked matches.", len(new_matches))
     for match in new_matches:
-        _result_attempted_at[int(match["match_id"])] = monotonic()
+        match_id = _coerce_int(match.get("match_id"), 0) or 0
+        if match_id <= 0:
+            continue
+        _result_attempted_at[match_id] = monotonic()
         try:
             await post_match(match, scheduled=True, recovery=True)
         except Exception as exc:
@@ -1193,19 +1527,25 @@ async def check_and_post() -> None:
 
 async def backfill_history(count: int = 10, any_league: bool = False) -> None:
     sent_matches = get_sent_set(state)
-    candidates = await asyncio.to_thread(get_recent_configured_matches)
-    if not candidates:
+    raw_candidates = await asyncio.to_thread(get_recent_configured_matches)
+    raw_candidates = raw_candidates if isinstance(raw_candidates, list) else []
+    if not raw_candidates:
         logger.info("No active configured matches found for backfill.")
         return
-    if not any_league:
-        candidates = [
-            match
-            for match in candidates
-            if is_allowed_tier1_league(match.get("leagueid"), match.get("league_name") or "")
-        ]
-    candidates = [match for match in candidates if match["match_id"] not in sent_matches]
+    candidates = []
+    for match in raw_candidates:
+        if not isinstance(match, dict):
+            continue
+        match_id = _coerce_int(match.get("match_id"))
+        if match_id is None or match_id <= 0 or match_id in sent_matches:
+            continue
+        if not any_league and not is_allowed_tier1_league(match.get("leagueid"), match.get("league_name") or ""):
+            continue
+        if match.get("match_id") != match_id:
+            match = dict(match, match_id=match_id)
+        candidates.append(match)
 
-    candidates.sort(key=lambda item: int(item.get("start_time") or 0), reverse=True)
+    candidates.sort(key=lambda item: _coerce_int(item.get("start_time"), 0) or 0, reverse=True)
     candidates = candidates[:count]
     if not candidates:
         logger.info("No matches available for backfill.")
@@ -1220,10 +1560,26 @@ async def backfill_tier1_history(count: int = 12, per_league: int = 3) -> None:
     sent_matches = get_sent_set(state)
     league_buckets: list[list[dict]] = []
 
-    recent_matches = await asyncio.to_thread(get_recent_configured_matches)
-    league_ids = list(dict.fromkeys(int(match["leagueid"]) for match in recent_matches))
+    raw_matches = await asyncio.to_thread(get_recent_configured_matches)
+    recent_matches = []
+    for match in raw_matches if isinstance(raw_matches, list) else []:
+        if not isinstance(match, dict):
+            continue
+        match_id = _coerce_int(match.get("match_id"))
+        league_id = _coerce_int(match.get("leagueid"))
+        if match_id is None or match_id <= 0 or league_id is None or league_id <= 0:
+            continue
+        if match_id in sent_matches:
+            continue
+        if match.get("match_id") != match_id or match.get("leagueid") != league_id:
+            match = dict(match, match_id=match_id, leagueid=league_id)
+        recent_matches.append(match)
+    league_ids = list(dict.fromkeys(_coerce_int(match.get("leagueid")) for match in recent_matches))
     for league_id in league_ids:
-        league_candidates = [match for match in recent_matches if match["leagueid"] == int(league_id) and match["match_id"] not in sent_matches]
+        league_candidates = [
+            match for match in recent_matches
+            if _coerce_int(match.get("leagueid")) == league_id
+        ]
         if league_candidates:
             league_buckets.append(league_candidates[:per_league])
 
@@ -1248,14 +1604,24 @@ async def backfill_tier1_history(count: int = 12, per_league: int = 3) -> None:
 
 async def backfill_current_league(league_id: int, count: int = 3) -> None:
     sent_matches = get_sent_set(state)
+    requested_league = _coerce_int(league_id)
     recent_matches = await asyncio.to_thread(get_recent_configured_matches)
-    candidates = [
-        match
-        for match in recent_matches
-        if match["leagueid"] == int(league_id)
-        if match["match_id"] not in sent_matches
-    ][:count]
+    candidates = []
+    if requested_league is not None and requested_league > 0:
+        for match in recent_matches if isinstance(recent_matches, list) else []:
+            if not isinstance(match, dict):
+                continue
+            match_league = _coerce_int(match.get("leagueid"))
+            match_id = _coerce_int(match.get("match_id"))
+            if match_league != requested_league:
+                continue
+            if match_id is None or match_id <= 0 or match_id in sent_matches:
+                continue
+            if match.get("match_id") != match_id:
+                match = dict(match, match_id=match_id)
+            candidates.append(match)
 
+    candidates = candidates[:count]
     if not candidates:
         logger.info("No previous matches found for league_id=%s", league_id)
         return
@@ -1266,38 +1632,49 @@ async def backfill_current_league(league_id: int, count: int = 3) -> None:
 
 
 async def post_historical_preview_and_result(match_summary: dict) -> None:
-    snapshot = await asyncio.to_thread(get_match_snapshot, int(match_summary["match_id"]))
-    preview_details = await asyncio.to_thread(_build_historical_preview_details, match_summary, snapshot)
-    if preview_details and has_complete_draft(preview_details) and has_enough_bans(preview_details):
+    match_summary = _dict_or_empty(match_summary)
+    match_id = _require_match_id(match_summary)
+    snapshot = await asyncio.to_thread(get_match_snapshot, match_id)
+    snapshot_payload = _dict_or_empty(snapshot)
+    preview_details = await asyncio.to_thread(_build_historical_preview_details, match_summary, snapshot_payload)
+    if isinstance(preview_details, dict) and has_complete_draft(preview_details) and has_enough_bans(preview_details):
         try:
             await send_historical_preview_post(
                 preview_details,
                 state,
-                match_id=int(match_summary["match_id"]),
+                match_id=match_id,
                 post_delay_seconds=POST_DELAY_SECONDS,
             )
         except Exception as exc:
-            logger.error("Failed to post historical preview %s: %s", match_summary["match_id"], exc)
+            logger.error("Failed to post historical preview %s: %s", match_summary.get("match_id"), exc)
 
-    await post_match(match_summary, snapshot=snapshot or None)
+    await post_match(match_summary, snapshot=snapshot_payload or None)
 
 
 def _sort_backfill_story_matches(matches: list[dict]) -> list[dict]:
     groups: dict[tuple[str, int], list[dict]] = {}
-    for match in matches:
-        series_id = int(match.get("series_id") or 0)
-        key = ("series", series_id) if series_id else ("single", int(match.get("match_id") or 0))
+    for match in matches if isinstance(matches, list) else []:
+        if not isinstance(match, dict):
+            continue
+        series_id = _coerce_int(match.get("series_id"), 0) or 0
+        match_id = _coerce_int(match.get("match_id"), 0) or 0
+        if match_id <= 0:
+            continue
+        key = ("series", series_id) if series_id > 0 else ("single", match_id)
         groups.setdefault(key, []).append(match)
 
     ordered_groups = []
     for group in groups.values():
-        group.sort(key=lambda item: (int(item.get("start_time") or 0), int(item.get("match_id") or 0)))
+        group.sort(key=lambda item: (
+            _coerce_int(item.get("start_time"), 0) or 0,
+            _coerce_int(item.get("match_id"), 0) or 0,
+        ))
         ordered_groups.append(group)
     ordered_groups.sort(
         key=lambda group: (
-            int(group[0].get("start_time") or 0),
-            int(group[0].get("series_id") or 0),
-            int(group[0].get("match_id") or 0),
+            _coerce_int(group[0].get("start_time"), 0) or 0,
+            _coerce_int(group[0].get("series_id"), 0) or 0,
+            _coerce_int(group[0].get("match_id"), 0) or 0,
         )
     )
 
@@ -1308,27 +1685,30 @@ def _sort_backfill_story_matches(matches: list[dict]) -> list[dict]:
 
 
 async def maybe_post_recovery_preview(match_summary: dict, snapshot: dict | None = None) -> None:
-    match_id = int(match_summary["match_id"])
+    match_summary = _dict_or_empty(match_summary)
+    match_id = _require_match_id(match_summary)
     if match_id in get_previewed_set(state):
         return
     tracked = get_tracked_live_matches(state)
-    if match_id in get_announced_live_set(state) or bool((tracked.get(match_id) or {}).get("preview_posted")):
+    if match_id in get_announced_live_set(state) or bool(
+            _dict_or_empty(tracked.get(match_id)).get("preview_posted")):
         remember_previewed_match(state, match_id)
         await asyncio.to_thread(save_state, state)
         return
 
     if snapshot is None:
         snapshot = await asyncio.to_thread(get_match_snapshot, match_id)
-    preview_details = await asyncio.to_thread(_build_historical_preview_details, match_summary, snapshot)
-    if not preview_details:
+    snapshot_payload = _dict_or_empty(snapshot)
+    preview_details = await asyncio.to_thread(_build_historical_preview_details, match_summary, snapshot_payload)
+    if not isinstance(preview_details, dict) or not preview_details:
         logger.info("Skipping recovery preview for %s because snapshot is unavailable.", match_id)
         return
     if not has_complete_draft(preview_details) or not has_enough_bans(preview_details):
         logger.info(
             "Skipping recovery preview for %s because draft is incomplete (players=%s bans=%s/%s).",
             match_id,
-            len(preview_details.get("players") or []),
-            len(preview_details.get("bans") or []),
+            len(_dict_list(preview_details.get("players"))),
+            len(_dict_list(preview_details.get("bans"))),
             MIN_PREVIEW_BANS,
         )
         return
@@ -1345,33 +1725,40 @@ async def maybe_post_recovery_preview(match_summary: dict, snapshot: dict | None
 
 
 async def backfill_league_story(league_id: int, count: int = 0, force: bool = False) -> None:
+    requested_league = _coerce_int(league_id)
+    if requested_league is None or requested_league <= 0:
+        logger.info("No historical league matches found for league_id=%s", league_id)
+        return
+    league_id = requested_league
     sent_matches = set() if force else get_sent_set(state)
-    rows = await asyncio.to_thread(get_league_matches, int(league_id))
-    recent_matches = await asyncio.to_thread(get_recent_configured_matches)
-    recent_by_match_id = {
-        int(match.get("match_id") or 0): match
-        for match in recent_matches
-        if int(match.get("leagueid") or 0) == int(league_id)
-    }
+    raw_rows = await asyncio.to_thread(get_league_matches, league_id)
+    rows = _dict_list(raw_rows)
+    raw_recent = await asyncio.to_thread(get_recent_configured_matches)
+    recent_by_match_id = {}
+    for match in _dict_list(raw_recent):
+        match_id = _coerce_int(match.get("match_id"))
+        if (match_id is not None and match_id > 0
+                and _coerce_int(match.get("leagueid")) == league_id):
+            recent_by_match_id[match_id] = match
     candidates = []
     for row in rows:
-        match_id = int(row.get("match_id") or 0)
-        if not match_id or match_id in sent_matches:
+        match_id = _coerce_int(row.get("match_id"))
+        if match_id is None or match_id <= 0 or match_id in sent_matches:
             continue
         if row.get("radiant_win") is None:
             continue
         summary = {
             "match_id": match_id,
-            "leagueid": int(row.get("leagueid") or league_id),
+            "leagueid": _first_positive_int(row.get("leagueid"), default=league_id),
             "league_name": _resolved_match_league_name(row),
-            "start_time": int(row.get("start_time") or 0),
+            "start_time": _coerce_int(row.get("start_time"), 0) or 0,
             "radiant_name": row.get("radiant_name") or "",
             "dire_name": row.get("dire_name") or "",
-            "radiant_team_id": int(row.get("radiant_team_id") or 0),
-            "dire_team_id": int(row.get("dire_team_id") or 0),
-            "radiant_score": int(row.get("radiant_score") or 0),
-            "dire_score": int(row.get("dire_score") or 0),
-            "series_id": int(row.get("series_id") or 0),
+            "radiant_team_id": _first_positive_int(row.get("radiant_team_id"), default=0),
+            "dire_team_id": _first_positive_int(row.get("dire_team_id"), default=0),
+            "radiant_score": _coerce_int(row.get("radiant_score"), 0) or 0,
+            "dire_score": _coerce_int(row.get("dire_score"), 0) or 0,
+            "series_id": _first_positive_int(row.get("series_id"), default=0),
             "series_type": row.get("series_type"),
         }
         _merge_match_summary_metadata(summary, recent_by_match_id.get(match_id))
@@ -1382,6 +1769,7 @@ async def backfill_league_story(league_id: int, count: int = 0, force: bool = Fa
         candidates.append(summary)
 
     candidates = _sort_backfill_story_matches(candidates)
+    count = _coerce_int(count, 0) or 0
     if count > 0:
         candidates = candidates[:count]
     if not candidates:

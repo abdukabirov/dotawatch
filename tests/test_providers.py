@@ -1,4 +1,6 @@
 import asyncio
+import json
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -6,6 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 import opendota_discovery as od
+import steam_fetcher as steam
 import stratz_fetcher as stratz
 from src.core.api_client import APIClient
 
@@ -102,6 +105,89 @@ class OpenDotaTests(unittest.TestCase):
             self.assertEqual(od.get_player_info(123)["name"], expected)
             self.clock.return_value += max(od.OPENDOTA_PLAYER_TTL_SECONDS, od.OPENDOTA_TEAM_TTL_SECONDS) + 1
 
+    def test_health_and_cache_payloads_are_isolated_copies(self):
+        od._opendota_last_status["live"] = {"status": 200}
+        od._endpoint_cooldowns["live"] = 1120
+        health = od.get_opendota_health()
+        health["last_status"]["live"]["status"] = "mutated"
+        health["endpoint_cooldowns"]["live"] = 1
+        fresh = od.get_opendota_health()
+        self.assertEqual(fresh["last_status"]["live"]["status"], 200)
+        self.assertEqual(fresh["endpoint_cooldowns"]["live"], 1120)
+
+        od._persistent_lookup_cache["teams"] = {
+            "123": {"updated_at": 1000, "data": {"name": "cached"}}
+        }
+        cached = od._cached_payload("teams", 123, 100)
+        cached["name"] = "changed"
+        self.assertEqual(od._cached_payload("teams", 123, 100)["name"], "cached")
+
+    def test_safe_ids_and_malformed_provider_rows(self):
+        self.assertEqual(od.get_team_info(True), {})
+        self.assertEqual(od.get_match_snapshot("bad"), {})
+        self.assertEqual(od.get_league_matches(False), [])
+        self.http.side_effect = [
+            response(200, [
+                {"match_id": 9, "leagueid": 1, "start_time": "bad"},
+                {"match_id": 10, "leagueid": 1},
+            ]),
+            response(200, [
+                {"match_id": "11", "league_id": "1", "radiant_score": "0", "game_time": 0}
+            ]),
+            response(200, [
+                {"match_id": 12, "league_id": 1, "radiant_score": "bad"}
+            ]),
+        ]
+        result, = od.get_recent_pro_matches({1})
+        self.assertEqual(result["match_id"], 10)
+        live, = od.get_live_league_matches({1})
+        self.assertEqual(live["match_id"], 11)
+        self.assertEqual(live["radiant_score"], 0)
+        self.assertEqual(live["game_time"], 0)
+        self.assertIsNone(od.get_live_league_matches({1}))
+
+
+class OpenDotaCacheFileTests(unittest.TestCase):
+    def test_persistent_cache_writes_are_serialized_and_leave_no_temp_files(self):
+        with TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "data" / "state.json"
+            cache_path = state_path.parent / "opendota_lookup_cache.json"
+            with (patch.object(od, "STATE_FILE", str(state_path)),
+                  patch.object(od, "_persistent_lookup_cache_loaded", False),
+                  patch.object(od, "_persistent_lookup_cache", {"teams": {}}),
+                  patch.object(od.time, "time", return_value=1000)):
+                errors = []
+                barrier = threading.Barrier(6)
+
+                def worker(index):
+                    barrier.wait()
+                    try:
+                        od._remember_payload("teams", index, {"name": f"team{index}"}, max_items=100)
+                    except Exception as exc:  # pragma: no cover - asserted below
+                        errors.append(exc)
+
+                threads = [threading.Thread(target=worker, args=(index,)) for index in range(6)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+
+                self.assertEqual(errors, [])
+                data = json.loads(cache_path.read_text(encoding="utf-8"))
+                self.assertEqual(set(data["teams"]), {str(index) for index in range(6)})
+                self.assertEqual(list(cache_path.parent.glob("opendota_lookup_cache.json.*")), [])
+
+    def test_persistent_cache_failure_cleans_up_temp_file(self):
+        with TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "data" / "state.json"
+            cache_path = state_path.parent / "opendota_lookup_cache.json"
+            with (patch.object(od, "STATE_FILE", str(state_path)),
+                  patch.object(od, "_persistent_lookup_cache", {"teams": {}}),
+                  patch.object(od.json, "dump", side_effect=OSError("disk full"))):
+                od._save_persistent_lookup_cache()
+            self.assertFalse(cache_path.exists())
+            self.assertEqual(list(cache_path.parent.glob("opendota_lookup_cache.json.*")), [])
+
 
 class StratzTests(unittest.TestCase):
     def setUp(self):
@@ -157,6 +243,132 @@ class StratzTests(unittest.TestCase):
         self.assertIsNone(stratz.get_match_details(123)["radiant_win"])
         self.assertIsNone(stratz.get_match_details(123, refresh=True))
         self.assertIs(stratz.get_match_details(123)["radiant_win"], True)
+
+    def test_live_matches_distinguish_error_empty_and_preserve_zero_time(self):
+        for payload in (None, {}, {"live": None}, {"live": {"matches": None}}, []):
+            with self.subTest(payload=payload):
+                self.graphql.return_value = payload
+                self.assertIsNone(stratz.get_live_matches())
+        self.graphql.return_value = {"live": {"matches": []}}
+        self.assertEqual(stratz.get_live_matches(), [])
+        self.graphql.return_value = {"live": {"matches": [
+            None,
+            {"matchId": "bad", "league": {"id": 18324, "displayName": "The International 2025"}},
+            {"matchId": 55, "league": {"id": 18324, "displayName": "The International 2025"},
+             "gameTime": 0, "gameMinute": 7, "radiantScore": 0, "radiantTeam": {"id": 1},
+             "direTeam": "bad"},
+        ]}}
+        result, = stratz.get_live_matches()
+        self.assertEqual(result["match_id"], 55)
+        self.assertEqual(result["game_time"], 0)
+        self.assertEqual(result["radiant_score"], 0)
+
+    def test_malformed_match_payloads_are_ignored_safely(self):
+        self.assertIsNone(stratz.get_match_details("bad"))
+        self.assertIsNone(stratz.get_match_details(True))
+        self.graphql.return_value = {"match": "bad"}
+        self.assertIsNone(stratz.get_match_details(123))
+
+        details = stratz.normalize_match({
+            "id": "123",
+            "players": "bad",
+            "pickBans": "bad",
+            "radiantTeam": "bad",
+            "direTeam": None,
+            "league": "bad",
+            "didRadiantWin": "true",
+            "durationSeconds": "bad",
+        })
+        self.assertEqual(details["match_id"], 123)
+        self.assertEqual(details["players"], [])
+        self.assertEqual(details["picks"], [])
+        self.assertEqual(details["bans"], [])
+        self.assertIsNone(details["radiant_win"])
+        self.assertIsNone(details["duration"])
+
+        self.graphql.return_value = {"leagues": [
+            None,
+            {"id": "bad"},
+            {"id": 18324, "displayName": "The International 2025",
+             "lastMatchDate": "bad", "hasLiveMatches": "true"},
+        ]}
+        result, = stratz.get_recent_tier1_leagues()
+        self.assertEqual(result["leagueid"], 18324)
+        self.assertEqual(result["last_match_date"], 0)
+        self.assertIs(result["has_live_matches"], False)
+
+        self.graphql.return_value = {"leagues": [None, {"matches": [None, {"id": "bad"}]}]}
+        self.assertEqual(stratz.get_league_recent_matches(18324), [])
+        self.assertEqual(stratz.get_league_recent_matches("bad"), [])
+
+
+class SteamTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(steam, "STEAM_API_KEY", "dummy"))
+        self.enterContext(patch.object(steam, "_live_cache", {"expires_at": 0.0, "games": []}))
+        self.enterContext(patch.object(steam, "_steam_blocked_until", 0.0))
+        self.enterContext(patch.object(steam, "_steam_last_status", {}))
+        self.http = self.enterContext(patch.object(steam.shared_http, "get"))
+
+    def test_transport_and_http_errors_enter_cooldown_without_raising(self):
+        self.http.side_effect = [None, response(500)]
+        self.assertEqual(steam.get_live_league_games(), [])
+        self.assertTrue(steam.get_steam_health()["blocked"])
+        steam._steam_blocked_until = 0.0
+        self.assertEqual(steam.get_live_league_games(), [])
+        self.assertTrue(steam.get_steam_health()["blocked"])
+
+    def test_malformed_json_and_payloads_are_reported(self):
+        for payload, expected in (
+            (ValueError("bad json"), "invalid_json"),
+            ([], "invalid_payload"),
+            ({"result": []}, "invalid_payload"),
+            ({"result": {"games": "bad"}}, "invalid_payload"),
+            ({"result": None}, "invalid_payload"),
+        ):
+            with self.subTest(payload=payload):
+                steam._steam_blocked_until = 0.0
+                steam._live_cache = {"expires_at": 0.0, "games": []}
+                http_response = Mock(status_code=200, headers={})
+                if isinstance(payload, Exception):
+                    http_response.json.side_effect = payload
+                else:
+                    http_response.json.return_value = payload
+                self.http.return_value = http_response
+                self.assertEqual(steam.get_live_league_games(), [])
+                self.assertEqual(
+                    steam.get_steam_health()["last_status"]["live"]["status"], expected
+                )
+
+    def test_valid_empty_response_is_cached_and_malformed_rows_are_skipped(self):
+        self.http.return_value = response(200, {"result": {"games": []}})
+        self.assertEqual(steam.get_live_league_games(), [])
+        self.assertEqual(steam.get_live_league_games(), [])
+        self.http.assert_called_once()
+
+        steam._live_cache = {"expires_at": 0.0, "games": []}
+        self.http.side_effect = [response(200, {"result": {"games": [
+            None,
+            {"match_id": "123"},
+            {"match_id": True},
+        ]}})]
+        games = steam.get_live_league_games()
+        self.assertEqual(len(games), 2)
+        self.assertEqual(steam.get_live_league_game("123"), {"match_id": "123"})
+        self.assertEqual(steam.get_live_league_game(True), {})
+        self.assertEqual(steam.get_live_league_game("bad"), {})
+
+    def test_retry_after_parsing_and_malformed_retry_after(self):
+        self.http.side_effect = [
+            response(429, headers={"Retry-After": "not-a-number"}),
+            response(429, headers={"Retry-After": "120"}),
+        ]
+        self.assertEqual(steam.get_live_league_games(), [])
+        self.assertTrue(steam.get_steam_health()["blocked"])
+        self.assertEqual(steam.get_steam_health()["last_status"]["live"]["status"], 429)
+        steam._steam_blocked_until = 0.0
+        self.assertEqual(steam.get_live_league_games(), [])
+        self.assertGreaterEqual(steam.get_steam_health()["blocked_remaining_seconds"], 100)
 
 
 class TransportTests(unittest.TestCase):

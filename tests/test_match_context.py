@@ -300,7 +300,9 @@ class MatchContextTests(unittest.TestCase):
                 await main.check_and_post()
                 done = True
                 await pulse
-            self.assertGreaterEqual(ticks, 20)
+            # Windows' asyncio clock can coalesce millisecond sleeps to ~15 ms;
+            # several heartbeats still prove discovery did not block the loop.
+            self.assertGreaterEqual(ticks, 3)
 
         asyncio.run(exercise_cycle())
 
@@ -334,3 +336,79 @@ class MatchContextTests(unittest.TestCase):
         entry = {"asset_wait_cycles": 1}
         self.assertFalse(main._wait_for_optional_assets(entry, True))
         self.assertNotIn("asset_wait_cycles", entry)
+
+    def test_float_best_of_is_not_reliable(self):
+        from formatter import series_context_is_reliable
+
+        context = {
+            "best_of": 3.0,
+            "game_number": 2,
+            "series_score": {"radiant": 1, "dire": 0},
+            "score_includes_current": True,
+        }
+        self.assertFalse(series_context_is_reliable(context))
+        self.assertIsNone(display_game_number(context))
+
+    def test_preview_preserves_explicit_zero_values_over_snapshot(self):
+        live = {
+            "match_id": 2,
+            "leagueid": 8,
+            "radiant_name": "Radiant",
+            "dire_name": "Dire",
+            "radiant_score": 0,
+            "dire_score": 0,
+            "game_time": 0,
+            "players": [
+                {"account_id": 1, "hero_id": 1, "team_slot": 0, "isRadiant": True, "name": "A"},
+                {"account_id": 2, "hero_id": 2, "team_slot": 0, "isRadiant": False, "name": "B"},
+                {"account_id": 3, "hero_id": 3, "team_slot": 0, "team": "Dire", "name": "Bad side"},
+            ],
+        }
+        snapshot = {"radiant_score": 45, "dire_score": 12, "duration": 2400, "players": []}
+        with (patch.object(main, "get_hero_map", return_value={}),
+              patch.object(main, "get_player_info", return_value={}),
+              patch.object(main, "get_match_snapshot", return_value=snapshot),
+              patch.object(main, "get_live_league_game", return_value={}),
+              patch.object(main, "get_match_details", return_value={}),
+              patch.object(main, "_build_series_context", return_value={}),
+              patch.object(main, "_apply_logo_fallback", side_effect=lambda details, _: details)):
+            details = main._build_preview_details(live, cache_draft=False)
+
+        self.assertEqual(details["radiant_score"], 0)
+        self.assertEqual(details["dire_score"], 0)
+        self.assertEqual(details["duration"], 0)
+        self.assertEqual(details["game_time"], 0)
+        self.assertEqual(len(details["players"]), 2)
+        self.assertTrue(all(type(player["isRadiant"]) is bool for player in details["players"]))
+
+    def test_malformed_player_sides_do_not_cross_merge_loadouts(self):
+        self.assertIsNone(main._summary_player_is_radiant(
+            {"isRadiant": "true", "team": False, "player_slot": "bad"}
+        ))
+        self.assertIsNone(main._summary_player_is_radiant({"player_slot": 300}))
+        item_map = {123: {"id": 123, "short_name": "blink", "display_name": "Blink"}}
+
+        details = {"players": [{"hero_id": 1, "isRadiant": "true", "name": "Player"}]}
+        snapshot = {"players": [{"hero_id": 1, "isRadiant": True, "item_0": 123}]}
+        with patch.object(main, "get_item_map", return_value=item_map):
+            main._merge_snapshot_player_loadouts(details, snapshot)
+        self.assertFalse(details["players"][0].get("items"))
+
+        live = {"players": [{"hero_id": 1, "isRadiant": "true",
+                             "neutral_item": {"short_name": "orbs"}}]}
+        details = {"players": [{"hero_id": 1, "account_id": 7, "isRadiant": True}]}
+        with patch.object(main, "get_item_map", return_value=item_map):
+            main._merge_live_neutral_items(details, live)
+        self.assertNotIn("neutral_item", details["players"][0])
+
+        snapshot = {"players": [
+            {"hero_id": 1, "isRadiant": "true"},
+            {"hero_id": 2, "isRadiant": True},
+            {"hero_id": 3, "is_radiant": False},
+        ]}
+        with (patch.object(main, "get_hero_map", return_value={}),
+              patch.object(main, "get_player_info", return_value={}),
+              patch.object(main, "_build_series_context", return_value={}),
+              patch.object(main, "_apply_logo_fallback", side_effect=lambda value, _: value)):
+            historical = main._build_historical_preview_details({"match_id": 9}, snapshot)
+        self.assertEqual([player["isRadiant"] for player in historical["players"]], [True, False])
