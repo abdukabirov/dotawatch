@@ -26,3 +26,4 @@ preview_*.png
 result_*.png
 *_probe.json
 *_logo.png
+/graphify-out/
