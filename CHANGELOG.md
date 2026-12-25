@@ -5,6 +5,12 @@ All notable changes to DotaWatch are documented here.
 DotaWatch follows Semantic Versioning. Release notes are generated from
 Conventional Commits by semantic-release.
 
+## [1.1.1](https://github.com/abduk%61birov/dotawatch/compare/v1.1.0...v1.1.1) (2026-12-25)
+
+### Fixed
+
+* harden provider normalization and match processing ([6dd2b42](https://github.com/abduk%61birov/dotawatch/commit/6dd2b423084a1d609a67bc0bc59288a5658f2bed))
+
 ## [1.1.0](https://github.com/abduk%61birov/dotawatch/compare/v1.0.2...v1.1.0) (2026-12-14)
 
 ### Added
