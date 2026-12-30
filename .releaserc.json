@@ -173,8 +173,9 @@
       }
     ],
     [
-      "@semantic-release/github",
+      "./scripts/publish-github-release.mjs",
       {
+        "releaseBodyTemplate": "<% const notes = (nextRelease.notes || '').replaceAll('https://github.com/abduk%61birov/dotawatch/', 'https://github.com/abdukabirov/dotawatch/'); const heading = /^(?:#{1,2}) (?:\\[([\\w.+-]+)\\]\\((https:\\/\\/[^\\s)]+)\\)|([\\w.+-]+)) \\(\\d{4}-\\d{2}-\\d{2}\\)[ \\t]*(?:\\r?\\n|$)/.exec(notes); const versionHeading = heading && (heading[1] || heading[3]) === nextRelease.version; const body = versionHeading ? notes.slice(heading[0].length).trim() : notes.trim(); const compare = versionHeading && lastRelease.gitTag && heading[2]; %><%= body %><% if (compare) { %><%= body ? '\\n\\n' : '' %>**Full Changelog**: [<%= lastRelease.gitTag %>...<%= nextRelease.gitTag %>](<%= compare %>)<% } %>",
         "successComment": false,
         "failComment": false
       }

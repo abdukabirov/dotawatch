@@ -25,13 +25,13 @@ Conventional Commits by semantic-release.
 
 ### Fixed
 
-* finalize DotaWatch reliability and CI checks ([5e6be8c](https://github.com/abduk%61birov/dotawatch/commit/5e6be8c53a17c511f21a86564a3c4cab16a3a0f2))
+* finalize DotaWatch reliability and CI checks ([#2](https://github.com/abdukabirov/dotawatch/pull/2)) ([5e6be8c](https://github.com/abduk%61birov/dotawatch/commit/5e6be8c53a17c511f21a86564a3c4cab16a3a0f2))
 
 ## [1.0.1](https://github.com/abduk%61birov/dotawatch/compare/v1.0.0...v1.0.1) (2026-12-07)
 
 ### Fixed
 
-* reliable series score and map number ([aa80786](https://github.com/abduk%61birov/dotawatch/commit/aa8078634dfc62a173ceb03aa456aa18c456ba00))
+* reliable series score and map number ([#1](https://github.com/abdukabirov/dotawatch/pull/1)) ([aa80786](https://github.com/abduk%61birov/dotawatch/commit/aa8078634dfc62a173ceb03aa456aa18c456ba00))
 
 ## 1.0.0 (2026-12-01)
 

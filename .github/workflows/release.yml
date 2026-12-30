@@ -30,6 +30,8 @@ jobs:
           node-version: "26"
       - name: Install Node dependencies
         run: npm ci
+      - name: Test release notes formatting
+        run: node --test tests/release-notes.test.cjs
       - name: Install Python dependencies
         run: python -m pip install -r requirements.txt
       - name: Compile Python sources
@@ -47,6 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: read
     env:
       GIT_AUTHOR_NAME: abdukabirov
       GIT_AUTHOR_EMAIL: 128067872+abdukabirov@users.noreply.github.com
